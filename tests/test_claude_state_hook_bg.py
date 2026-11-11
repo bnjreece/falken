@@ -207,9 +207,8 @@ class PayloadTaskTests(HookCase):
         self.assertEqual(self.stop_with([], self.QUIET), 'done')
         self.assertEqual(self.idle_notification(self.QUIET), 'done')
 
-    # Claude Code lists its always-on subscription to a published artifact as a running
-    # `monitor` task for as long as the session lives. Like a cron, it can wake the session
-    # later, but it is not work in flight.
+    # Observed on Claude Code 2.1.322: a session subscribed to a published artifact lists
+    # that subscription as a running `monitor` task at every Stop, with nothing running.
     WATCH = {'id': 'w1', 'type': 'monitor', 'status': 'running',
              'description': 'live updates for artifact https://claude.ai/artifact/example (Example page)'}
 
@@ -235,10 +234,39 @@ class PayloadTaskTests(HookCase):
             'no description': {'id': 'w1', 'type': 'monitor', 'status': 'running'},
             'description not text': dict(self.WATCH, description=['live updates for artifact x']),
             'entry not an object': 'live updates for artifact https://claude.ai/artifact/example',
+            'MCP monitor (carries server and tool)': dict(self.WATCH, server='example', tool='watch'),
+            'carries a server only': dict(self.WATCH, server='example'),
+            'carries a tool only': dict(self.WATCH, tool='watch'),
         }
         for name, task in lookalikes.items():
             with self.subTest(name=name):
                 self.assertEqual(self.stop_with([task], self.QUIET), 'working')
+
+    def test_several_artifact_watches_are_done(self):
+        second = dict(self.WATCH, id='w2',
+                      description='live updates for artifact https://claude.ai/artifact/other (Other page)')
+        self.assertEqual(self.stop_with([self.WATCH, second], self.QUIET), 'done')
+
+    def test_artifact_watch_beside_an_unreadable_entry_keeps_working(self):
+        # Falsy and odd entries are not the watch, so they count: fail toward `working`.
+        for odd in (None, [], {}, 0, '', [[self.WATCH]]):
+            with self.subTest(odd=repr(odd)[:30]):
+                self.assertEqual(self.stop_with([self.WATCH, odd], self.QUIET), 'working')
+
+    def test_watch_only_stop_releases_an_earlier_seal(self):
+        tasks = [self.WATCH, {'id': 't1', 'type': 'workflow', 'status': 'running', 'name': 'example'}]
+        self.assertEqual(self.stop_with(tasks, self.QUIET), 'working')
+        self.assertEqual(self.idle_notification(self.QUIET), 'working')
+        self.assertEqual(self.stop_with([self.WATCH], self.QUIET), 'done')
+        self.assertEqual(self.idle_notification(self.QUIET), 'done')
+
+    def test_watch_only_stop_clears_stale_tool_markers(self):
+        # A tool whose PostToolUse never arrived leaves a marker; a watch-only Stop is a clean
+        # Stop and must clear it, or the idle Notification would hold `working`.
+        self.run_hook({'hook_event_name': 'PreToolUse'}, self.QUIET)
+        self.assertEqual(self.idle_notification(self.QUIET), 'working')
+        self.assertEqual(self.stop_with([self.WATCH], self.QUIET), 'done')
+        self.assertEqual(self.idle_notification(self.QUIET), 'done')
 
     def test_missing_list_falls_back_to_badge(self):
         self.assertEqual(self.stop(self.BUSY), 'working')

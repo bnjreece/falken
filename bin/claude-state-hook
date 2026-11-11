@@ -90,13 +90,18 @@ tool_depth() {
 # field is absent (older Claude Code, registry unreachable) or unparseable, in which case the
 # caller falls back to the badge scrape. `session_crons` is deliberately ignored: a scheduled
 # wakeup is not work in flight, and a session idling until its next /loop tick is `done`.
-# The artifact watch is skipped for the same reason (2026-11-11): once a session publishes or
-# subscribes to an artifact, Claude Code keeps a `monitor` entry described as "live updates for
-# artifact <url> (...)" in this list for the life of the session, so every Stop read as
-# `working` until the next prompt. It can wake the session later, like a cron, but nothing is
-# running. Only that exact shape is skipped; any entry that is not recognisably it (another
-# monitor, a non-object, a missing or non-text description) still counts as work, so a change
-# in Claude Code's wording degrades to the old over-report, never to a false `done`.
+# An artifact watch is skipped too (2026-11-11). Observed on Claude Code 2.1.322: a session
+# subscribed to live updates for a published artifact listed that subscription here at every
+# Stop as a running `monitor` described as "live updates for artifact <url> (...)", with no
+# badge in the mode bar and nothing running, so the session read `working` until the next
+# prompt. The payload has no field that marks the entry as automatic, so this is a HEURISTIC:
+# an entry is skipped when it is an object of type `monitor`, carries no `server` or `tool`
+# (those mark an MCP monitor), and its description starts with that phrase. KNOWN LIMIT: a
+# Monitor started on purpose on a WebSocket URL and described with the same opening words is
+# skipped as well, and if it is the only work in flight the Stop reads `done`. Every other
+# entry still counts, including non-objects and entries with a missing or non-text
+# description, and if Claude Code rewords the watch so the prefix stops matching, the old
+# over-report returns rather than a false `done`.
 bg_task_count() {
   command -v python3 >/dev/null 2>&1 || return 0
   printf '%s' "$payload" | python3 -c 'import json,sys
@@ -107,6 +112,7 @@ except Exception:
 bt=d.get("background_tasks") if isinstance(d,dict) else None
 def artifact_watch(t):
     return (isinstance(t,dict) and t.get("type")=="monitor"
+            and "server" not in t and "tool" not in t
             and isinstance(t.get("description"),str)
             and t["description"].startswith("live updates for artifact "))
 if isinstance(bt,list): print(sum(1 for t in bt if not artifact_watch(t)))' 2>/dev/null
