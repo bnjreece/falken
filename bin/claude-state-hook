@@ -90,11 +90,13 @@ tool_depth() {
 # field is absent (older Claude Code, registry unreachable) or unparseable, in which case the
 # caller falls back to the badge scrape. `session_crons` is deliberately ignored: a scheduled
 # wakeup is not work in flight, and a session idling until its next /loop tick is `done`.
-# An artifact watch is skipped too (2026-11-11). Observed on Claude Code 2.1.322: a session
-# subscribed to live updates for a published artifact listed that subscription here at every
-# Stop as a running `monitor` described as "live updates for artifact <url> (...)", with no
-# badge in the mode bar and nothing running, so the session read `working` until the next
-# prompt. The payload has no field that marks the entry as automatic, so this is a HEURISTIC:
+# An artifact watch is skipped too (2026-11-11). Observed on Claude Code 2.1.322: a captured
+# SubagentStop payload (it carries the same list as Stop's) listed a session's subscription
+# to live updates for a published artifact as a running `monitor` described as "live updates
+# for artifact <url> (...)", with no monitor badge in the mode bar. Counting that entry makes
+# a Stop write `working` and install the idle-Notification seal; that session had shown
+# `working` for about nine hours after its last turn ended. The payload has no field that
+# marks the entry as automatic, so this is a HEURISTIC:
 # an entry is skipped when it is an object of type `monitor`, carries no `server` or `tool`
 # (those mark an MCP monitor), and its description starts with that phrase. KNOWN LIMIT: a
 # Monitor started on purpose on a WebSocket URL and described with the same opening words is

@@ -207,8 +207,9 @@ class PayloadTaskTests(HookCase):
         self.assertEqual(self.stop_with([], self.QUIET), 'done')
         self.assertEqual(self.idle_notification(self.QUIET), 'done')
 
-    # Observed on Claude Code 2.1.322: a session subscribed to a published artifact lists
-    # that subscription as a running `monitor` task at every Stop, with nothing running.
+    # Observed on Claude Code 2.1.322: a captured SubagentStop payload (it carries the same
+    # list as Stop's) listed a session's artifact subscription as a running `monitor`, with
+    # no monitor badge in the mode bar.
     WATCH = {'id': 'w1', 'type': 'monitor', 'status': 'running',
              'description': 'live updates for artifact https://claude.ai/artifact/example (Example page)'}
 
@@ -237,10 +238,22 @@ class PayloadTaskTests(HookCase):
             'MCP monitor (carries server and tool)': dict(self.WATCH, server='example', tool='watch'),
             'carries a server only': dict(self.WATCH, server='example'),
             'carries a tool only': dict(self.WATCH, tool='watch'),
+            'server present but null': dict(self.WATCH, server=None),
+            'tool present but empty': dict(self.WATCH, tool=''),
+            'plural artifacts': dict(self.WATCH, description='live updates for artifacts in the build'),
+            'phrase without the trailing space': dict(self.WATCH, description='live updates for artifact'),
+            'capitalised': dict(self.WATCH, description='Live updates for artifact https://claude.ai/artifact/example'),
+            'leading space': dict(self.WATCH, description=' live updates for artifact https://claude.ai/artifact/example'),
         }
         for name, task in lookalikes.items():
             with self.subTest(name=name):
                 self.assertEqual(self.stop_with([task], self.QUIET), 'working')
+
+    def test_known_limit_same_prefix_monitor_is_skipped(self):
+        # The payload cannot tell an automatic watch from a Monitor someone started on purpose
+        # and described with the same opening words. This pins the documented limit.
+        purposeful = dict(self.WATCH, id='m1', description='live updates for artifact build status')
+        self.assertEqual(self.stop_with([purposeful], self.QUIET), 'done')
 
     def test_several_artifact_watches_are_done(self):
         second = dict(self.WATCH, id='w2',
