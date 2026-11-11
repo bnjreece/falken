@@ -207,6 +207,39 @@ class PayloadTaskTests(HookCase):
         self.assertEqual(self.stop_with([], self.QUIET), 'done')
         self.assertEqual(self.idle_notification(self.QUIET), 'done')
 
+    # Claude Code lists its always-on subscription to a published artifact as a running
+    # `monitor` task for as long as the session lives. Like a cron, it can wake the session
+    # later, but it is not work in flight.
+    WATCH = {'id': 'w1', 'type': 'monitor', 'status': 'running',
+             'description': 'live updates for artifact https://claude.ai/artifact/example (Example page)'}
+
+    def test_artifact_watch_alone_is_done(self):
+        self.assertEqual(self.stop_with([self.WATCH], self.QUIET), 'done')
+
+    def test_artifact_watch_does_not_seal_against_idle_notification(self):
+        self.stop_with([self.WATCH], self.QUIET)
+        self.assertEqual(self.idle_notification(self.QUIET), 'done')
+
+    def test_artifact_watch_beside_real_work_keeps_working(self):
+        shell = {'id': 't1', 'type': 'shell', 'status': 'running', 'description': 'example'}
+        for tasks in ([self.WATCH, shell], [shell, self.WATCH]):
+            with self.subTest(first=tasks[0]['id']):
+                self.assertEqual(self.stop_with(tasks, self.QUIET), 'working')
+
+    def test_only_the_artifact_watch_is_skipped(self):
+        # Each entry differs from WATCH in one way and must still count as work.
+        lookalikes = {
+            'other monitor': dict(self.WATCH, description='tail the build log'),
+            'phrase not at the start': dict(self.WATCH, description='wait for live updates for artifact builds'),
+            'not a monitor': dict(self.WATCH, type='shell'),
+            'no description': {'id': 'w1', 'type': 'monitor', 'status': 'running'},
+            'description not text': dict(self.WATCH, description=['live updates for artifact x']),
+            'entry not an object': 'live updates for artifact https://claude.ai/artifact/example',
+        }
+        for name, task in lookalikes.items():
+            with self.subTest(name=name):
+                self.assertEqual(self.stop_with([task], self.QUIET), 'working')
+
     def test_missing_list_falls_back_to_badge(self):
         self.assertEqual(self.stop(self.BUSY), 'working')
         self.assertEqual(self.stop(self.QUIET), 'done')

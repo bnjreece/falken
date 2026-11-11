@@ -90,6 +90,13 @@ tool_depth() {
 # field is absent (older Claude Code, registry unreachable) or unparseable, in which case the
 # caller falls back to the badge scrape. `session_crons` is deliberately ignored: a scheduled
 # wakeup is not work in flight, and a session idling until its next /loop tick is `done`.
+# The artifact watch is skipped for the same reason (2026-11-11): once a session publishes or
+# subscribes to an artifact, Claude Code keeps a `monitor` entry described as "live updates for
+# artifact <url> (...)" in this list for the life of the session, so every Stop read as
+# `working` until the next prompt. It can wake the session later, like a cron, but nothing is
+# running. Only that exact shape is skipped; any entry that is not recognisably it (another
+# monitor, a non-object, a missing or non-text description) still counts as work, so a change
+# in Claude Code's wording degrades to the old over-report, never to a false `done`.
 bg_task_count() {
   command -v python3 >/dev/null 2>&1 || return 0
   printf '%s' "$payload" | python3 -c 'import json,sys
@@ -98,7 +105,11 @@ try:
 except Exception:
     sys.exit(0)
 bt=d.get("background_tasks") if isinstance(d,dict) else None
-if isinstance(bt,list): print(len(bt))' 2>/dev/null
+def artifact_watch(t):
+    return (isinstance(t,dict) and t.get("type")=="monitor"
+            and isinstance(t.get("description"),str)
+            and t["description"].startswith("live updates for artifact "))
+if isinstance(bt,list): print(sum(1 for t in bt if not artifact_watch(t)))' 2>/dev/null
 }
 
 # --- background-work badge --------------------------------------------------------------
