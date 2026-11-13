@@ -2,6 +2,7 @@
   "name": "falken",
   "private": true,
   "description": "tmux + multi-agent Claude Code cockpit. Scripts in bin/ are symlinked into ~/bin.",
+  "license": "MIT",
   "falken": {
     "tier": "prototype"
   },

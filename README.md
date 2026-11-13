@@ -39,6 +39,10 @@ Then wire the tmux keybinds + status line into `~/.tmux.conf`, and the Claude ho
 | [`FELDD-CC-INTEGRATION.md`](FELDD-CC-INTEGRATION.md) | the optional SP-1 hardware LED integration |
 | [`SPLASH-CONCEPTS.md`](SPLASH-CONCEPTS.md) | boot-splash design explorations |
 
+## License
+
+MIT. See [`LICENSE`](LICENSE).
+
 ---
 
 *[reece.is](https://reece.is) · the falcon over your fleet*
