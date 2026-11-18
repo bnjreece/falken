@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""copilot-state-hook — GitHub Copilot CLI lifecycle adapter for the Falken tmux board.
+
+Called from copilot-plugin/hooks.json as `copilot-state-hook <Event>` with the payload
+on stdin. Observed on Copilot CLI 1.0.114: blocking hooks run one at a time, in order;
+only `notification` is asynchronous, so it is the one event checked for staleness.
+
+Like the Codex adapter it assumes one agent per tmux session and drops an event it
+cannot place (tmux does not name the pane's session in time, or the board lock stays
+busy); the board catches up on the next event. The session's turn facts live in
+~/.falken/copilot/, read and written under the board lock that tmux-state-sync shares,
+and the board shows the word they imply:
+    needs   - a permission prompt or a question is waiting on the human
+    working - a turn is running
+    done    - the turn ended
+    idle    - nothing has happened yet in this conversation
+`wrapped` stays until a human prompt. Copilot sessions are not verify-gated yet.
+It prints nothing to stdout and always exits 0: Copilot fails a preToolUse hook closed.
+"""
+import sys
+
+sys.dont_write_bytecode = True   # importing tmux-state-sync must not leave a cache in bin/
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import time
+
+EVENTS = {'SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse',
+          'PostToolUseFailure', 'notification', 'Stop', 'SessionEnd'}
+ASK_TOOLS = {'AskUserQuestion', 'ask_user'}
+
+
+def load_sync():
+    path = Path(__file__).resolve().parent / 'tmux-state-sync'
+    loader = importlib.machinery.SourceFileLoader('falken_state_sync', str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def text(payload, *keys):
+    """The first of `keys` that holds a non-empty string, else ''."""
+    for key in keys:
+        value = payload.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return ''
+
+
+def tmux_session(pane):
+    try:
+        result = subprocess.run(['tmux', 'display', '-pt', pane, '#{session_name}'],
+                                capture_output=True, text=True, timeout=1)
+    except (OSError, subprocess.TimeoutExpired):
+        return ''
+    return result.stdout.rstrip('\n') if result.returncode == 0 else ''
+
+
+class Hook:
+    def __init__(self, sync, session, payload, sid, sent):
+        self.sync = sync
+        self.board = sync.STATE / session
+        self.payload = payload
+        self.sid = sid
+        self.sent = sent   # the event's own time, ns
+        self.state = sync.copilot_load(session)
+
+    def live(self):
+        """A conversation started here (a root event) and has not ended."""
+        return bool(self.state.get('sid')) and not self.state.get('closed')
+
+    def marked(self):
+        """The payload names an agent: root inputs carry no agent id."""
+        return any(self.payload.get(key) not in (None, '') for key in ('agent_id', 'agentId'))
+
+    def child(self):
+        """A subagent's event: its own session id, or an agent id."""
+        return self.sid != self.state.get('sid') or self.marked()
+
+    def publish(self, human=False, late=False):
+        """Every event that changes the facts publishes. late: an asynchronous event,
+        which writes only over this hook's own last write (never a wrap, another agent's
+        board, or one written after a dropped SessionEnd)."""
+        state = self.state
+        # The newest event the facts have seen, by its own send time: the Ctrl+C
+        # reconcile needs an abort newer than it.
+        state['last_ns'] = max(self.sent, state.get('last_ns') or 0)
+        value = ('needs' if state.get('needs') else 'working' if state.get('active')
+                 else 'done' if state.get('ended') else 'idle')
+        try:
+            current, written = self.board.read_text().strip(), self.board.stat().st_mtime_ns
+        except FileNotFoundError:
+            current = written = None
+        if current == 'wrapped' and not human:
+            return   # wrapped belongs to the human: only a prompt clears it
+        if written == state.get('board_ns') and current == value:
+            return   # already showing it, as this hook's own write
+        if late and written != state.get('board_ns'):
+            return
+        self.board.parent.mkdir(parents=True, exist_ok=True)
+        self.board.write_text(value + '\n')
+        # The Ctrl+C reconcile acts only on a board whose last write was this hook's.
+        self.state['board_ns'] = self.board.stat().st_mtime_ns
+
+    def begin(self):
+        """SessionStart and UserPromptSubmit name the conversation; each starts clean."""
+        home = Path(os.environ.get('COPILOT_HOME') or Path.home() / '.copilot')
+        # Copilot resolves a relative COPILOT_HOME against its own working directory,
+        # which the refresh cannot know: no Ctrl+C reconcile then.
+        events = str(home / 'session-state' / self.sid / 'events.jsonl') if home.is_absolute() else ''
+        self.state = {'sid': self.sid, 'events': events, 'active': False, 'ended': False,
+                      'turn_ns': self.sent, 'open': {}, 'needs': []}
+
+    # --- events -------------------------------------------------------------------
+    def SessionStart(self):
+        # Copilot fires this lazily, just before the first prompt of a conversation.
+        if self.marked():
+            return   # a subagent's start is not the conversation's
+        self.begin()
+        self.publish()
+
+    def UserPromptSubmit(self):
+        if self.marked():
+            return   # only the human's prompt starts a turn (or clears a wrap)
+        self.begin()
+        self.state['active'] = True
+        self.publish(human=True)
+
+    def PreToolUse(self):
+        tool = text(self.payload, 'tool_use_id', 'toolCallId')
+        if not tool or not self.live():
+            return
+        if not self.state['active']:
+            if self.child():
+                return   # no subagent tracking once the root turn has stopped
+            # The root agent runs tools only inside a turn, so its prompt hook was missed.
+            self.state.update(active=True, ended=False, turn_ns=self.sent)
+        self.state['open'][tool] = self.sent
+        if text(self.payload, 'tool_name', 'toolName') in ASK_TOOLS:
+            self.state['needs'].append(tool)   # a question waits on the human until answered
+        self.publish()
+
+    def PostToolUse(self):
+        tool = text(self.payload, 'tool_use_id', 'toolCallId')
+        if not tool or not self.live() or tool not in self.state['open']:
+            return   # a tool this turn never saw start (or one Stop forgot) changes nothing
+        del self.state['open'][tool]
+        self.state['needs'] = [t for t in self.state['needs'] if t != tool]
+        self.publish()
+
+    PostToolUseFailure = PostToolUse
+
+    def notification(self):
+        # A permission prompt or a dialog (a question, an MCP elicitation) fires one of
+        # these as it appears. It names no tool and can be handled late, so every tool
+        # still open that was already open when it was sent may own it, and needs holds
+        # until all of them finish: answering one prompt never hides another. With no
+        # such tool it is dropped as unplaceable.
+        kind = text(self.payload, 'notification_type', 'notificationType')
+        if kind not in ('permission_prompt', 'elicitation_dialog') or not self.live():
+            return
+        owners = {tool for tool, started in self.state['open'].items() if started <= self.sent}
+        if owners:
+            self.state['needs'] = sorted(set(self.state['needs']) | owners)
+            self.publish(late=True)
+
+    def Stop(self):
+        # A subagent's stop, or a stop from a conversation this pane has left, is not
+        # the turn's end. The root's stop forgets every tool (a denied prompt fires no
+        # tool hook, so its needs ends here); subagent work after it is not tracked.
+        if not self.live() or self.child():
+            return
+        self.state.update(active=False, ended=True, open={}, needs=[])
+        self.publish()
+
+    def SessionEnd(self):
+        # /exit or tmux kill-pane (after which tmux cannot name the session, so the end
+        # is skipped and the refresh prunes the board with the session). The tombstone
+        # keeps a late notification from recreating the board.
+        if not self.live() or self.child():
+            return
+        self.board.unlink(missing_ok=True)
+        self.state = {'sid': self.sid, 'closed': True}
+
+
+def main():
+    raw = sys.stdin.buffer.read()   # drain first, before any early exit
+    if len(sys.argv) != 2 or sys.argv[1] not in EVENTS:
+        return
+    event, pane = sys.argv[1], os.environ.get('TMUX_PANE', '')
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        return
+    if not pane or not isinstance(payload, dict):
+        return
+    sid = text(payload, 'session_id', 'sessionId')
+    sync = load_sync()
+    stamp = payload.get('timestamp')   # epoch ms (camelCase payloads) or ISO 8601 UTC
+    sent = stamp * 1_000_000 if type(stamp) is int else sync.iso_ns(stamp)
+    if not re.fullmatch(r'[A-Za-z0-9-]+', sid) or sent is None:
+        return   # every observed payload has both
+    if sent > time.time_ns():
+        return   # Copilot stamps on this clock before the hook runs: a later time would hide a Ctrl+C
+    session = tmux_session(pane)
+    if not session or '/' in session or '\n' in session or session in ('.', '..'):
+        return
+    try:
+        with sync.state_lock(session, wait=2):
+            hook = Hook(sync, session, payload, sid, sent)
+            getattr(hook, event)()
+            sync.copilot_save(session, hook.state)
+    except TimeoutError:
+        pass   # the board catches up on the next event
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception as error:
+        # Never fail the tool or the stop: a board problem is not the agent's problem.
+        print(f'copilot-state-hook: {error}', file=sys.stderr)
+    sys.exit(0)

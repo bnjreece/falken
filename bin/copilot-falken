@@ -1,0 +1,12 @@
+#!/bin/bash
+# copilot-falken — run GitHub Copilot CLI with Falken lifecycle hooks scoped to this process.
+# The hooks ride on --plugin-dir (copilot-plugin/ in this repo), so plain `copilot`,
+# ~/.copilot settings and repo hooks stay untouched. Roll back by launching `copilot`.
+
+# Follow the ~/bin symlink back to this repo, where copilot-plugin/ lives.
+repo=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+
+if ! command -v copilot >/dev/null 2>&1; then
+  printf 'copilot not found. Install GitHub Copilot CLI: brew install --cask copilot-cli\n' >&2; exit 1
+fi
+exec copilot --plugin-dir="$repo/copilot-plugin" "$@"

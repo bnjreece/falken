@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""Seed/prune the board and reconcile a missed Codex capacity-failure hook.
+"""Seed/prune the board and reconcile two turn endings that fire no hook.
 
-Only a terminal capacity error immediately followed by Codex's empty prompt
-qualifies. Never infer completion or inactivity from elapsed time or CPU usage.
+Codex: only a terminal capacity error immediately followed by Codex's empty
+prompt qualifies. Copilot CLI: only a Ctrl+C `abort` record in the session's own
+event log, newer than every event the hook has seen and not followed by a new turn.
+Never infer completion or inactivity from elapsed time or CPU usage.
 """
+import calendar
 import contextlib
 import fcntl
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -16,16 +20,35 @@ import time
 
 STATE = Path.home() / '.claude/agent-state'
 SCRATCH = Path.home() / '.falken/codex'
+COPILOT = Path.home() / '.falken/copilot'
 CAPACITY = '⚠ Selected model is at capacity. Please try a different model.'
+# Event-log records that start, continue or abort a Copilot turn (observed on 1.0.114).
+# assistant.turn_end is left out: after a Ctrl+C during a hook, Copilot logs it after the
+# abort that ended the turn.
+TURN_EVENTS = {'user.message', 'assistant.turn_start', 'tool.execution_start',
+               'tool.execution_complete', 'abort'}
+TAIL_BYTES = 256 * 1024
 
 
 @contextlib.contextmanager
-def state_lock(session):
+def state_lock(session, wait=None):
     directory = SCRATCH / 'state-locks'
     directory.mkdir(parents=True, exist_ok=True)
     key = hashlib.sha256(session.encode()).hexdigest()
     with (directory / key).open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        if wait is None:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        else:
+            # Copilot hooks run under a 5 s deadline: give up rather than stall a tool.
+            deadline = time.monotonic() + wait
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError('state lock busy')
+                    time.sleep(0.05)
         yield
 
 
@@ -148,6 +171,110 @@ def reconcile(live):
                 pass
 
 
+# The Copilot hook's turn facts for one tmux session, written only under its state_lock:
+# conversation id, its events.jsonl, whether a turn runs or ended, when it began, open
+# tools with their start times, tools waiting on the human, the newest event seen, and
+# the mtime of the hook's last board write.
+def copilot_path(session):
+    return COPILOT / (hashlib.sha256(session.encode()).hexdigest() + '.json')
+
+
+def copilot_load(session):
+    try:
+        state = json.loads(copilot_path(session).read_text())
+    except (OSError, ValueError):
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def copilot_save(session, state):
+    COPILOT.mkdir(parents=True, exist_ok=True)
+    tmp = copilot_path(session).with_suffix(f'.{os.getpid()}')
+    tmp.write_text(json.dumps(state))
+    os.replace(tmp, copilot_path(session))
+
+
+def iso_ns(value):
+    """An ISO 8601 UTC time as Copilot writes it (2026-11-21T18:52:02.912Z) in integer
+    nanoseconds, or None for anything else."""
+    match = isinstance(value, str) and re.fullmatch(
+        r'(\d{4}-\d\d-\d\dT\d\d:\d\d:[0-5]\d)(?:\.(\d{1,9}))?Z', value)
+    if not match:
+        return None
+    try:
+        seconds = calendar.timegm(time.strptime(match[1], '%Y-%m-%dT%H:%M:%S'))
+    except ValueError:
+        return None
+    return seconds * 1_000_000_000 + int((match[2] or '0').ljust(9, '0'))
+
+
+def last_turn_event(path):
+    """The newest turn record in the tail of a Copilot events.jsonl, or None when the
+    tail cannot be read with certainty (its last record is unfinished, or a newer record
+    does not parse; a window that starts mid-record never parses as one). Records split
+    on LF bytes only: JSON strings may hold U+2028, which str.splitlines() would treat
+    as a line break."""
+    with path.open('rb') as log:
+        log.seek(max(0, log.seek(0, os.SEEK_END) - TAIL_BYTES))
+        lines = log.read(TAIL_BYTES).split(b'\n')
+    if lines[-1]:
+        return None
+    for raw in reversed(lines[:-1]):
+        if not raw.strip():
+            continue
+        try:
+            event = json.loads(raw)
+        except ValueError:
+            return None
+        if not isinstance(event, dict) or not isinstance(event.get('type'), str):
+            return None
+        if event['type'] in TURN_EVENTS:
+            return event
+    return None
+
+
+def copilot_abort(path, after_ns):
+    """The Ctrl+C abort that ends the log's last turn, if it is newer than after_ns."""
+    event = last_turn_event(path)
+    if (not event or event['type'] != 'abort' or not isinstance(event.get('data'), dict)
+            or event['data'].get('reason') != 'user_initiated'):
+        return None
+    stamp = iso_ns(event.get('timestamp'))
+    return event if stamp is not None and stamp > after_ns else None
+
+
+def reconcile_copilot(live):
+    """Ctrl+C in Copilot CLI fires no hook (github/copilot-cli#5075), so the board would
+    keep `working` (or a cancelled prompt's `needs`) until the next prompt. Copilot does
+    log an `abort` record: when that is the log's last turn record and newer than the
+    newest hook event the session's facts have seen, the turn ended. Only a board whose
+    last write was the Copilot hook's counts: stale facts (a killed pane's SessionEnd is
+    dropped) must never end another agent's turn in that session."""
+    for session in sorted(live):
+        try:
+            state = copilot_load(session)
+            events, seen = state.get('events'), state.get('last_ns')
+            if not events or type(seen) is not int:
+                continue
+            path = STATE / session
+            before = snapshot(path)
+            if (path.read_text().strip() not in ('working', 'needs')
+                    or before[1] != state.get('board_ns')
+                    or time.time() - before[1] / 1e9 < 3):   # let in-flight hooks land
+                continue
+            event = copilot_abort(Path(events), seen)
+            if event is None:
+                continue
+            with state_lock(session, wait=1):
+                if snapshot(path) != before or copilot_load(session) != state:
+                    continue   # a hook or a wrap wrote since
+                state.update(active=False, ended=True, open={}, needs=[])
+                path.write_text('done\n')
+                copilot_save(session, state)
+        except Exception:
+            continue   # one bad session must not stop the refresh for the rest
+
+
 def main():
     if len(sys.argv) == 3 and sys.argv[1] == '--remove-state':
         write_state(sys.argv[2], None)
@@ -178,6 +305,7 @@ def main():
             except OSError:
                 pass
     reconcile(live)
+    reconcile_copilot(live)
 
 
 if __name__ == '__main__':

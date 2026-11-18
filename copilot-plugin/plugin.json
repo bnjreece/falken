@@ -1,0 +1,6 @@
+{
+  "name": "falken",
+  "description": "Falken tmux agent-board hooks for GitHub Copilot CLI",
+  "version": "1.0.0",
+  "license": "MIT"
+}

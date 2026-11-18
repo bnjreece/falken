@@ -15,6 +15,8 @@ ${L3}   ▀    ▀  ▀ ▀▀▀▀ ▀  ▀ ▀▀▀▀ ▀  ▀${x}
   ${b}SESSIONS${x}
     ${g}cs${x} [name]        start/attach a Claude session (plays the reece splash on create)
     ${g}csd${x} [name]       same, but --dangerously-skip-permissions
+    ${g}xsd${x} [name] [dir] Codex session, approvals and sandbox bypassed
+    ${g}ghsd${x} [name] [dir] GitHub Copilot CLI session, --yolo
     ${g}ta${x} <name> attach   ${g}tl${x} list   ${g}tk${x} <name> kill
 
   ${b}STATUS BAR${x} ${d}(bottom of every session)${x}
@@ -47,7 +49,7 @@ ${L3}   ▀    ▀  ▀ ▀▀▀▀ ▀  ▀ ▀▀▀▀ ▀  ▀${x}
 
   ${b}SP-1 / feldd-cc${x} ${d}— the physical box mirrors your fleet ${x}${d}(switcher shows ${x}${g}● live${d} / ${x}${d}○ offline)${x}
     ${d}feldd-cc bridges the agent board to the SP-1 over Bluetooth. The 4 front Track${x}
-    ${d}LEDs = your 4 most-recently-active sessions — the ${x}${b}[1]-[4]${x}${d} badges in the switcher.${x}
+    ${d}LEDs = your 4 most-recently-active Claude sessions — the ${x}${b}[1]-[4]${x}${d} badges in the switcher.${x}
 
     ${b}Track LEDs${x} ${d}— what each light means${x}
       ${r}fast blink${x}   needs you
