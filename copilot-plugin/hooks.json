@@ -7,7 +7,7 @@
     "PostToolUse": [{"type": "command", "bash": "set +eu; h=\"$COPILOT_PLUGIN_ROOT/../bin/copilot-state-hook\"; [ -x \"$h\" ] && \"$h\" PostToolUse; /bin/cat >/dev/null; exit 0", "timeoutSec": 5}],
     "PostToolUseFailure": [{"type": "command", "bash": "set +eu; h=\"$COPILOT_PLUGIN_ROOT/../bin/copilot-state-hook\"; [ -x \"$h\" ] && \"$h\" PostToolUseFailure; /bin/cat >/dev/null; exit 0", "timeoutSec": 5}],
     "notification": [{"type": "command", "bash": "set +eu; h=\"$COPILOT_PLUGIN_ROOT/../bin/copilot-state-hook\"; [ -x \"$h\" ] && \"$h\" notification; /bin/cat >/dev/null; exit 0", "timeoutSec": 5}],
-    "Stop": [{"type": "command", "bash": "set +eu; h=\"$COPILOT_PLUGIN_ROOT/../bin/copilot-state-hook\"; [ -x \"$h\" ] && \"$h\" Stop; /bin/cat >/dev/null; exit 0", "timeoutSec": 5}],
+    "Stop": [{"type": "command", "bash": "set +eu; h=\"$COPILOT_PLUGIN_ROOT/../bin/copilot-state-hook\"; [ -x \"$h\" ] && \"$h\" Stop; /bin/cat >/dev/null; exit 0", "timeoutSec": 360}],
     "SessionEnd": [{"type": "command", "bash": "set +eu; h=\"$COPILOT_PLUGIN_ROOT/../bin/copilot-state-hook\"; [ -x \"$h\" ] && \"$h\" SessionEnd; /bin/cat >/dev/null; exit 0", "timeoutSec": 5}]
   }
 }

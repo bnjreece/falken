@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -102,9 +103,11 @@ class CopilotCase(unittest.TestCase):
         self.calls = self.home / 'tmux-calls'
         # A /bin/sh fake: it answers well inside the hook's 1 s tmux timeout.
         (self.fakebin / 'tmux').write_text(FAKE_TMUX)
-        (self.fakebin / 'falken-verify').write_text('#!/bin/sh\necho "verify must not run" >&2\nexit 1\n')
         for path in self.fakebin.iterdir():
             path.chmod(0o755)
+            # macOS scans a new executable on its first run, which can outlast the hook's
+            # 1 s tmux timeout on a busy machine: take that hit here, untimed.
+            subprocess.run([str(path), 'warm-up'], capture_output=True, env={'TMUX_CALLS': os.devnull})
         # An allowlisted environment: nothing from the developer's shell leaks in.
         self.env = {'HOME': str(self.home), 'LANG': 'en_US.UTF-8', 'TMUX_PANE': '%1',
                     'TMPDIR': str(self.home), 'TMUX_CALLS': str(self.calls),
@@ -112,7 +115,9 @@ class CopilotCase(unittest.TestCase):
                     'PATH': ':'.join([str(self.fakebin)] + SYSTEM_PATH)}
         self.state = self.home / '.claude/agent-state' / SESSION
         self.cwd = self.home / 'work'
-        self.cwd.mkdir()
+        # A repo root with no package.json: the walk for the verify gate's opt-in stops
+        # here, whatever directory the temp dir sits in.
+        (self.cwd / '.git').mkdir(parents=True)
 
     # --- payloads -------------------------------------------------------------------
     def pascal(self, event, at=None, **fields):
@@ -188,15 +193,6 @@ class HookTests(CopilotCase):
         self.assertEqual(self.quiet('Stop', self.stop()), 'done')
         # Each write is recorded as the hook's own, for the Ctrl+C reconcile.
         self.assertEqual(self.facts()['board_ns'], self.state.stat().st_mtime_ns)
-
-    def test_copilot_sessions_are_not_verify_gated_yet(self):
-        self.cwd = self.home / 'repo'
-        (self.cwd / '.git').mkdir(parents=True)
-        (self.cwd / 'package.json').write_text('{"falken": {"tier": "prototype"}}')
-        self.prompt()
-        result = self.hook('Stop', self.stop())
-        self.assertEqual(self.board(), 'done')
-        self.assertNotIn('verify must not run', result.stderr)
 
     def test_permission_prompt_needs_until_its_tool_completes(self):
         self.prompt()
@@ -664,13 +660,588 @@ class AbortReconcileTests(CopilotCase):
                                'None', 'None', 'None', 'None', 'None'])
 
 
+FAKE_VERIFY = r"""#!/usr/bin/env python3
+# A stand-in for falken-verify, driven by env: VERIFY_RC (exit code), VERIFY_OUT (output),
+# VERIFY_ABORT (an events.jsonl to append a Ctrl+C abort to while it runs), VERIFY_WRAP
+# (a board file to wrap while it runs), VERIFY_LOCK (a lock file to try, recording whether
+# verify runs outside the board lock), VERIFY_FACTS + VERIFY_PATCH (facts to change while it
+# runs), VERIFY_SLEEP (seconds to hang), VERIFY_LINGER (a pid file for a child left holding
+# the output open), VERIFY_WRAP_AS (another word than wrapped),
+# VERIFY_PARTIAL (an events.jsonl to leave an unfinished record in). Each run appends its argv to VERIFY_CALLS.
+import datetime, fcntl, json, os, sys
+with open(os.environ['VERIFY_CALLS'], 'a') as calls:
+    calls.write(json.dumps(sys.argv[1:]) + '\n')
+if os.environ.get('VERIFY_LOCK'):
+    with open(os.environ['VERIFY_LOCK'], 'a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            print('lock was free')
+        except BlockingIOError:
+            print('lock was held')
+if os.environ.get('VERIFY_ABORT'):
+    stamp = os.environ.get('VERIFY_ABORT_AT') or datetime.datetime.now(
+        datetime.timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+    with open(os.environ['VERIFY_ABORT'], 'a') as log:
+        log.write(json.dumps({'type': 'abort', 'timestamp': stamp, 'data': {'reason': 'user_initiated'}}) + '\n')
+if os.environ.get('VERIFY_SHOW_BOARD'):
+    with open(os.environ['VERIFY_SHOW_BOARD']) as board:
+        print('board during verify: ' + board.read().strip())
+if os.environ.get('VERIFY_LINGER'):
+    import subprocess
+    child = subprocess.Popen(['sleep', '30'], stdout=sys.stdout, stderr=sys.stdout)
+    with open(os.environ['VERIFY_LINGER'], 'w') as pid:
+        pid.write(str(child.pid))
+if os.environ.get('VERIFY_SLEEP'):
+    import time
+    time.sleep(float(os.environ['VERIFY_SLEEP']))
+if os.environ.get('VERIFY_PATCH'):
+    with open(os.environ['VERIFY_FACTS']) as facts:
+        state = json.load(facts)
+    state.update(json.loads(os.environ['VERIFY_PATCH']))
+    with open(os.environ['VERIFY_FACTS'], 'w') as facts:
+        json.dump(state, facts)
+if os.environ.get('VERIFY_WRAP'):
+    with open(os.environ['VERIFY_WRAP'], 'w') as board:
+        board.write(os.environ.get('VERIFY_WRAP_AS', 'wrapped') + '\n')
+if os.environ.get('VERIFY_PARTIAL'):
+    with open(os.environ['VERIFY_PARTIAL'], 'a') as log:
+        log.write('{"type": "tool.execution_st')   # a record Copilot is still writing
+sys.stdout.buffer.write(os.environ.get('VERIFY_OUT', '').encode('utf-8', 'surrogateescape'))
+sys.exit(int(os.environ.get('VERIFY_RC', '0')))
+"""
+
+
+class GateTests(CopilotCase):
+    def setUp(self):
+        super().setUp()
+        self.bin = self.home / 'falken-bin'
+        self.bin.mkdir()
+        for name in ('copilot-state-hook', 'tmux-state-sync'):
+            shutil.copy2(ROOT / 'bin' / name, self.bin / name)
+        verify = self.bin / 'falken-verify'
+        verify.write_text(FAKE_VERIFY)
+        verify.chmod(0o755)
+        self.repo = self.home / 'repo'
+        (self.repo / '.git').mkdir(parents=True)
+        (self.repo / 'package.json').write_text('{"falken": {"tier": "prototype"}}')
+        self.cwd = self.repo / 'src'          # a session started below the repo root
+        self.cwd.mkdir()
+        self.verify_calls = self.home / 'verify-calls'
+        self.events = self.home / '.copilot/session-state' / SID / 'events.jsonl'
+        self.events.parent.mkdir(parents=True)
+        self.events.touch()
+        self.env['VERIFY_CALLS'] = str(self.verify_calls)
+
+    def run_hook(self, event, payload, **env):
+        result = subprocess.run([sys.executable, str(self.bin / 'copilot-state-hook'), event],
+                                input=json.dumps(payload), text=True, capture_output=True,
+                                env=dict(self.env, **env), timeout=60, cwd=self.home)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result
+
+    def gate_stop(self, rc=1, out='lint failed: \x1b[31mbin/example: syntax error\x1b[0m\n', **env):
+        """Run a root Stop with verify exiting rc; returns (board, block or None, stderr)."""
+        result = self.run_hook('Stop', self.stop(), VERIFY_RC=str(rc), VERIFY_OUT=out, **env)
+        block = json.loads(result.stdout) if result.stdout else None
+        return self.board(), block, result.stderr
+
+    def gate_prompt(self, prompt='go'):
+        self.run_hook('UserPromptSubmit', self.pascal('UserPromptSubmit', prompt=prompt))
+        return self.board()
+
+    def verify_runs(self):
+        return [json.loads(line) for line in self.verify_calls.read_text().splitlines()] \
+            if self.verify_calls.exists() else []
+
+    def nonce(self, block):
+        return re.search(r'\[(falken-gate-[0-9a-f]+)\]', block['reason'])[1]
+
+    def refresh(self):
+        subprocess.run([sys.executable, str(self.bin / 'tmux-state-sync')], env=self.env,
+                       check=True, timeout=20)
+        return self.board()
+
+    def log_abort(self):
+        time.sleep(0.01)                               # strictly after the last hook event
+        with self.events.open('a') as log:
+            log.write(json.dumps({'type': 'abort', 'timestamp': iso(time.time()),
+                                  'data': {'reason': 'user_initiated'}}) + '\n')
+
+    def age_board(self, at):
+        path = self.home / '.claude/agent-state' / SESSION
+        os.utime(path, (at, at))
+        facts = self.facts()
+        facts['board_ns'] = path.stat().st_mtime_ns
+        self.facts_path().write_text(json.dumps(facts))
+
+    def test_an_ungated_repo_never_verifies(self):
+        (self.repo / 'package.json').write_text('{"name": "x", "dependencies": {"falken-utils": "1"}}')
+        self.gate_prompt()
+        self.assertEqual(self.gate_stop(rc=1), ('done', None, ''))
+        (self.repo / 'package.json').write_text('not json')
+        self.gate_prompt()
+        self.assertEqual(self.gate_stop(rc=1), ('done', None, ''))
+        self.assertEqual(self.verify_runs(), [])
+
+    def test_the_opt_in_is_read_at_the_git_root(self):
+        (self.cwd / 'package.json').write_text('{"name": "a-workspace-package"}')
+        self.gate_prompt()
+        self.gate_stop(rc=0)
+        self.assertEqual(self.verify_runs(), [[str(self.repo)]])
+
+    def test_green_is_done_and_verify_gets_the_repo_root(self):
+        self.gate_prompt()
+        self.assertEqual(self.gate_stop(rc=0), ('done', None, ''))
+        self.assertEqual(self.verify_runs(), [[str(self.repo)]])
+        self.assertEqual(self.facts().get('tries', 0), 0)
+        self.assertNotIn('verifying', self.facts())
+
+    def test_red_blocks_the_stop_with_the_output_and_a_nonce(self):
+        self.gate_prompt()
+        board, block, err = self.gate_stop(rc=1)
+        self.assertEqual((board, err), ('working', ''))
+        self.assertEqual(set(block), {'decision', 'reason'})
+        self.assertEqual(block['decision'], 'block')
+        self.assertTrue(block['reason'].startswith('lint failed: bin/example: syntax error\n\n'))
+        self.assertNotIn('\x1b', block['reason'])
+        self.assertIn('verify RED (attempt 1/3)', block['reason'])
+        self.assertEqual(self.facts()['pending'], [self.nonce(block)])
+
+    def test_the_gates_own_prompt_keeps_the_chain_and_a_wrap(self):
+        self.gate_prompt()
+        _, block, _ = self.gate_stop(rc=1)
+        self.set_board('wrapped')
+        self.assertEqual(self.gate_prompt(block['reason']), 'wrapped')
+        self.assertEqual((self.facts().get('tries', 0), self.facts()['pending']), (1, []))
+        self.assertEqual(self.gate_stop(rc=1)[:2], ('wrapped', None))   # parked: no verify, no block
+        self.assertEqual(len(self.verify_runs()), 1)
+
+    def test_red_three_times_surfaces_needs_without_blocking(self):
+        self.gate_prompt()
+        for attempt in (1, 2):
+            board, block, _ = self.gate_stop(rc=1)
+            self.assertIn(f'(attempt {attempt}/3)', block['reason'])
+            self.assertEqual(self.gate_prompt(block['reason']), 'working')
+        board, block, err = self.gate_stop(rc=1)
+        self.assertEqual((board, block), ('needs', None))
+        self.assertIn('verify still RED after 3 attempts', err)
+        self.assertEqual((self.facts()['held'], self.facts().get('tries', 0)), (True, 3))
+        self.assertEqual(self.gate_prompt('a human prompt'), 'working')
+        self.assertEqual(self.facts().get('tries', 0), 0)
+
+    def test_green_ends_the_chain(self):
+        self.gate_prompt()
+        _, block, _ = self.gate_stop(rc=1)
+        self.gate_prompt(block['reason'])
+        self.assertEqual(self.gate_stop(rc=0), ('done', None, ''))
+        self.assertEqual(self.facts().get('tries', 0), 0)
+
+    def test_a_prompt_typed_during_verify_runs_first_and_the_cap_still_holds(self):
+        # Seen live on 1.0.119: the queued human prompt runs before the gate's continuation.
+        self.gate_prompt()
+        _, a, _ = self.gate_stop(rc=1)
+        self.assertEqual(self.gate_prompt('the human, queued'), 'working')
+        self.assertEqual((self.facts().get('tries', 0), self.facts()['pending']), (0, [self.nonce(a)]))
+        blocks = []
+        _, b, _ = self.gate_stop(rc=1)
+        blocks.append(b)
+        queue = [a, b]
+        for _ in range(3):                             # a, b, then the block a's turn raised
+            self.gate_prompt(queue.pop(0)['reason'])
+            board, block, _ = self.gate_stop(rc=1)
+            if block:
+                blocks.append(block)
+                queue.append(block)
+        self.assertEqual(queue, [])                    # (a cap that never holds fails here)
+        self.assertEqual(len(blocks), 2)   # attempts 1 and 2 block; attempt 3 holds (cap 3)
+        self.assertEqual(board, 'needs')
+
+    def test_a_late_continuation_after_a_hold_reverifies_but_never_blocks(self):
+        self.gate_prompt()
+        _, a, _ = self.gate_stop(rc=1)
+        self.gate_prompt('the human, queued')          # runs before a's continuation
+        _, b, _ = self.gate_stop(rc=1)
+        self.gate_prompt(a['reason'])
+        self.assertEqual(self.gate_stop(rc=3)[:2], ('needs', None))   # infra: held
+        self.assertEqual(self.gate_prompt(b['reason']), 'working')    # b still queued
+        self.assertEqual(self.facts().get('tries', 0), 3)
+        self.assertEqual(self.gate_stop(rc=1)[:2], ('needs', None))   # re-verified, no block
+        self.gate_prompt('the human')
+        self.assertEqual(self.gate_stop(rc=0)[:2], ('done', None))
+
+    def test_verify_that_cannot_run_honestly_surfaces_needs(self):
+        for rc in (2, 3):
+            self.gate_prompt()
+            board, block, err = self.gate_stop(rc=rc, out='op: not signed in\n')
+            self.assertEqual((board, block), ('needs', None), rc)
+            self.assertIn('op: not signed in', err)
+            self.assertIn('verify could not run honestly', err)
+        (self.bin / 'falken-verify').chmod(0o644)
+        self.gate_prompt()
+        board, block, err = self.gate_stop(rc=1)
+        self.assertEqual((board, block), ('needs', None))
+        self.assertIn('falken-verify is missing', err)
+        (self.bin / 'falken-verify').write_text('#!/nonexistent/interpreter\n')
+        (self.bin / 'falken-verify').chmod(0o755)
+        self.gate_prompt()
+        board, block, err = self.gate_stop(rc=1)
+        self.assertEqual((board, block), ('needs', None))
+        self.assertIn('could not start', err)
+
+    def test_undecodable_output_still_blocks(self):
+        self.gate_prompt()
+        board, block, _ = self.gate_stop(rc=1, out='bad byte: \udcff\n')
+        self.assertEqual(board, 'working')
+        self.assertIn('bad byte: �', block['reason'])
+
+    def test_only_the_tail_of_long_output_is_sent(self):
+        for size in (10_000, 200_000):                 # under and over what the hook reads
+            self.gate_prompt()
+            _, block, _ = self.gate_stop(rc=1, out='x' * size + 'END\n')
+            head = block['reason'].split('\n\n--- falken gate')[0]
+            self.assertEqual((len(head), head[-3:]), (4096, 'END'))
+
+    def test_a_new_conversation_does_not_inherit_a_red_tree(self):
+        self.gate_prompt()
+        self.gate_stop(rc=1)
+        events = self.home / '.copilot/session-state/new-1/events.jsonl'
+        events.parent.mkdir(parents=True)
+        events.touch()
+        self.run_hook('UserPromptSubmit', self.pascal('UserPromptSubmit', session_id='new-1', prompt='hi'))
+        self.assertNotIn('red', self.facts())
+        self.age_board(time.time() - 10)
+        self.events = events
+        self.log_abort()
+        self.assertEqual(self.refresh(), 'done')
+
+    def test_with_eight_blocks_unanswered_red_surfaces_needs_and_every_nonce_is_kept(self):
+        blocks = []
+        for _ in range(8):
+            self.gate_prompt('the human')
+            blocks.append(self.gate_stop(rc=1)[1])
+        self.gate_prompt('the human')
+        board, block, stderr = self.gate_stop(rc=1)
+        self.assertEqual((board, block), ('needs', None))
+        self.assertIn('8 gate blocks unanswered', stderr)
+        self.set_board('wrapped')
+        self.gate_prompt(blocks[0]['reason'])          # the oldest is still the gate's own
+        self.assertEqual(self.board(), 'wrapped')
+        self.assertEqual(len(self.facts()['pending']), 7)
+
+    def test_a_relative_cwd_is_taken_from_the_hooks_directory(self):
+        self.gate_prompt()
+        self.run_hook('Stop', self.stop(cwd='repo/src'), VERIFY_RC='0')   # (the hook runs in HOME)
+        self.assertEqual(self.verify_runs(), [[os.path.realpath(self.repo)]])
+
+    def test_a_manifest_that_is_not_a_regular_file_never_gates(self):
+        (self.repo / 'package.json').unlink()
+        os.mkfifo(self.repo / 'package.json')          # a read would wait for a writer forever
+        self.gate_prompt()
+        self.assertEqual(self.gate_stop(rc=1), ('done', None, ''))
+
+    def test_output_that_cannot_be_read_back_surfaces_needs(self):
+        site = self.home / 'site'
+        site.mkdir()
+        (site / 'sitecustomize.py').write_text(
+            "import tempfile\n"
+            "_make = tempfile.TemporaryFile\n"
+            "class Unreadable:\n"
+            "    def __init__(self): self.file = _make()\n"
+            "    def fileno(self): return self.file.fileno()\n"
+            "    def seek(self, *args): raise OSError('seek failed')\n"
+            "    def __enter__(self): return self\n"
+            "    def __exit__(self, *args): self.file.close()\n"
+            "tempfile.TemporaryFile = lambda *args, **kwargs: Unreadable()\n")
+        self.gate_prompt()
+        board, block, stderr = self.gate_stop(rc=1, PYTHONPATH=str(site))
+        self.assertEqual((board, block), ('needs', None))
+        self.assertIn('output could not be read', stderr)
+
+    def test_an_opt_out_after_an_undecided_verify_ends_done(self):
+        self.gate_prompt()
+        facts = self.facts()
+        facts.update(verifying=time.time_ns() + 300 * 10**9, tries=1)   # phase 2 never got the lock
+        self.facts_path().write_text(json.dumps(facts))
+        (self.repo / 'package.json').write_text('{"name": "x"}')
+        self.assertEqual(self.gate_stop(rc=1)[:2], ('done', None))     # (its prompt was dropped)
+        self.assertNotIn('verifying', self.facts())
+
+    def test_a_root_tool_after_an_undecided_verify_retires_its_deadline(self):
+        self.gate_prompt()
+        facts = self.facts()
+        facts.update(verifying=time.time_ns() + 300 * 10**9, tries=1, active=False)   # phase 2 never got the lock
+        self.facts_path().write_text(json.dumps(facts))
+        self.run_hook('PreToolUse', self.tool('PreToolUse', 'call_x'))   # (its prompt was dropped)
+        self.assertEqual(self.board(), 'working')
+        self.assertNotIn('verifying', self.facts())
+        self.assertTrue(self.facts()['red'])
+
+    def test_red_with_an_unreadable_ctrl_c_log_surfaces_needs(self):
+        self.gate_prompt()
+        self.events.unlink()
+        self.events.mkdir()                            # reading it fails for any user
+        board, block, stderr = self.gate_stop(rc=1)
+        self.assertEqual((board, block), ('needs', None))
+        self.assertIn('Ctrl+C log could not be read', stderr)
+
+    def test_a_ctrl_c_in_the_stops_own_millisecond_never_lets_red_block(self):
+        self.gate_prompt()
+        at = time.time()
+        result = self.run_hook('Stop', self.stop(at=at), VERIFY_RC='1', VERIFY_OUT='red\n',
+                               VERIFY_ABORT=str(self.events), VERIFY_ABORT_AT=iso(at))
+        self.assertEqual((self.board(), result.stdout), ('needs', ''))
+        self.assertIn('could not be read for certain', result.stderr)
+
+    def test_with_a_relative_copilot_home_red_surfaces_needs_without_blocking(self):
+        for rc, want in ((1, 'needs'), (0, 'done')):
+            self.run_hook('UserPromptSubmit', self.pascal('UserPromptSubmit', prompt='go'),
+                          COPILOT_HOME='.copilot')
+            self.assertEqual(self.facts()['events'], '')
+            board, block, _ = self.gate_stop(rc=rc, COPILOT_HOME='.copilot')
+            self.assertEqual((board, block), (want, None), rc)
+
+    def test_hyperlinks_and_control_bytes_are_stripped_from_the_reason(self):
+        self.gate_prompt()
+        out = '\x1b]8;;file:///x/bin/a.js\x1b\\bin/a.js\x1b]8;;\x1b\\: \x1b[38:2::255:0:0merror\x1b[0m\r\n\x07\tdone\n'
+        _, block, _ = self.gate_stop(rc=1, out=out)
+        self.assertTrue(block['reason'].startswith('bin/a.js: error\n\tdone\n\n--- falken gate ['))
+
+    def test_a_log_whose_tail_window_holds_no_turn_record_never_lets_red_block(self):
+        window = 256 * 1024
+        line = json.dumps({'type': 'hook.start', 'data': {'pad': 'x' * 200}}) + '\n'
+        count, extra = divmod(window, len(line))
+        filler = line * (count - 1) + json.dumps({'type': 'hook.start', 'data': {'pad': 'x' * (200 + extra)}}) + '\n'
+        self.assertEqual(len(filler), window)          # the window starts exactly after the abort
+        self.gate_prompt()
+        with self.events.open('a') as log:
+            log.write(json.dumps({'type': 'abort', 'timestamp': iso(time.time() + 0.5),
+                                  'data': {'reason': 'user_initiated'}}) + '\n' + filler)
+        board, block, stderr = self.gate_stop(rc=1)
+        self.assertEqual((board, block), ('needs', None))
+        self.assertIn('could not be read for certain', stderr)
+
+    def test_a_green_verify_is_done_while_a_leftover_process_holds_its_output(self):
+        pidfile = self.home / 'linger.pid'
+        self.addCleanup(lambda: pidfile.exists() and subprocess.run(['kill', '-9', pidfile.read_text()]))
+        self.gate_prompt()
+        began = time.monotonic()
+        self.assertEqual(self.gate_stop(rc=0, VERIFY_LINGER=str(pidfile))[:2], ('done', None))
+        self.assertTrue(pidfile.is_file())              # verify ran and left its child behind
+        self.assertLess(time.monotonic() - began, 15)   # not after the leftover's 30 s
+
+    def test_a_hung_verify_is_cut_off_by_the_backstop(self):
+        hook = self.bin / 'copilot-state-hook'
+        source = hook.read_text()
+        self.assertIn('\nVERIFY_TIMEOUT = 330 ', source)
+        hook.write_text(source.replace('\nVERIFY_TIMEOUT = 330 ', '\nVERIFY_TIMEOUT = 1 '))
+        self.gate_prompt()
+        board, block, stderr = self.gate_stop(rc=1, VERIFY_SLEEP='30')
+        self.assertEqual((board, block), ('needs', None))
+        self.assertIn('did not finish within 1 s', stderr)
+        self.assertNotIn('verifying', self.facts())
+
+    def test_output_that_cannot_be_captured_surfaces_needs(self):
+        site = self.home / 'site'
+        site.mkdir()
+        (site / 'sitecustomize.py').write_text("import tempfile\ntempfile.tempdir = '/nonexistent-falken'\n")
+        self.gate_prompt()
+        board, block, stderr = self.gate_stop(rc=0, PYTHONPATH=str(site))
+        self.assertEqual((board, block), ('needs', None))
+        self.assertIn('could not capture output', stderr)
+
+    def test_a_nonce_from_another_conversation_is_a_human_prompt(self):
+        self.gate_prompt()
+        _, block, _ = self.gate_stop(rc=1)
+        self.set_board('wrapped')
+        self.run_hook('UserPromptSubmit', self.pascal('UserPromptSubmit', session_id='new-1',
+                                                      prompt=block['reason']))
+        self.assertEqual(self.board(), 'working')     # the human's prompt clears the wrap
+        self.assertEqual(self.facts().get('tries', 0), 0)
+
+    def test_a_verify_the_refresh_already_settled_never_blocks(self):
+        self.gate_prompt()
+        patch = json.dumps({'verifying': None, 'held': True, 'tries': 3})
+        board, block, _ = self.gate_stop(rc=1, VERIFY_FACTS=str(self.facts_path()), VERIFY_PATCH=patch)
+        self.assertEqual((board, block), ('working', None))   # (the refresh owns the board)
+        self.assertNotIn('pending', self.facts())
+
+    def test_an_error_deciding_surfaces_needs_and_never_blocks(self):
+        self.gate_prompt()
+        board, block, _ = self.gate_stop(rc=1, VERIFY_FACTS=str(self.facts_path()),
+                                         VERIFY_PATCH=json.dumps({'tries': 'bad'}))
+        self.assertEqual((board, block), ('needs', None))
+        self.assertEqual((self.facts()['held'], self.facts()['tries'], 'verifying' in self.facts()),
+                         (True, 3, False))
+
+    def test_the_board_shows_working_while_verify_runs(self):
+        board = self.home / '.claude/agent-state' / SESSION
+        self.gate_prompt()
+        _, block, _ = self.gate_stop(rc=1, out='', VERIFY_SHOW_BOARD=str(board))
+        self.assertTrue(block['reason'].startswith('board during verify: working'))
+
+    def test_verify_runs_outside_the_board_lock(self):
+        lock = self.home / '.falken/codex/state-locks' / hashlib.sha256(SESSION.encode()).hexdigest()
+        self.gate_prompt()
+        _, block, _ = self.gate_stop(rc=1, out='', VERIFY_LOCK=str(lock))
+        self.assertTrue(block['reason'].startswith('lock was free'))
+
+    def test_a_ctrl_c_during_verify_is_decided_by_the_gate(self):
+        self.gate_prompt()
+        board, block, _ = self.gate_stop(rc=1, VERIFY_ABORT=str(self.events))
+        self.assertEqual((board, block), ('needs', None))   # Copilot would ignore a block now
+        self.assertEqual(self.refresh(), 'needs')
+        self.age_board(time.time() - 10)
+        self.assertEqual(self.refresh(), 'needs')
+        self.gate_prompt('the human')
+        self.assertEqual(self.gate_stop(rc=0, VERIFY_ABORT=str(self.events))[:2], ('done', None))
+        # The gate accounted for the abort: the refresh must never act on it again.
+        abort = json.loads(self.events.read_text().splitlines()[-1])
+        stamp = datetime.strptime(abort['timestamp'], '%Y-%m-%dT%H:%M:%S.%fZ').replace(tzinfo=timezone.utc)
+        self.assertGreaterEqual(self.facts()['last_ns'], round(stamp.timestamp() * 1000) * 10**6)
+
+    def test_a_wrap_during_verify_is_kept_and_nothing_blocks(self):
+        self.gate_prompt()
+        board = self.home / '.claude/agent-state' / SESSION
+        self.assertEqual(self.gate_stop(rc=1, VERIFY_WRAP=str(board))[:2], ('wrapped', None))
+        self.assertNotIn('verifying', self.facts())
+
+    def test_a_result_reached_during_a_wrap_still_counts_after_the_unwrap(self):
+        board = self.home / '.claude/agent-state' / SESSION
+        for rc, after in ((1, 'needs'), (0, 'done')):   # red stands; a green clears an earlier red
+            self.gate_prompt()
+            self.assertEqual(self.gate_stop(rc=rc, VERIFY_WRAP=str(board))[:2], ('wrapped', None))
+            self.gate_prompt('the human')                # clears the wrap
+            self.age_board(time.time() - 10)
+            self.log_abort()
+            self.assertEqual(self.refresh(), after, rc)
+
+    def test_a_human_prompt_after_an_undecided_verify_keeps_the_tree_unproven(self):
+        self.gate_prompt()
+        facts = self.facts()
+        facts.update(verifying=time.time_ns() + 300 * 10**9, tries=1)   # phase 2 never got the lock
+        self.facts_path().write_text(json.dumps(facts))
+        self.gate_prompt('the human')
+        self.assertEqual((self.facts().get('red'), self.facts().get('tries', 0)), (True, 0))
+        self.age_board(time.time() - 10)
+        self.log_abort()
+        self.assertEqual(self.refresh(), 'needs')
+
+    def test_opting_out_retires_the_gates_last_result(self):
+        self.gate_prompt()
+        self.gate_stop(rc=1)
+        (self.repo / 'package.json').write_text('{"name": "x"}')
+        self.gate_prompt('the human')
+        self.assertEqual(self.gate_stop(rc=1)[:2], ('done', None))
+        self.assertNotIn('red', self.facts())
+        self.gate_prompt('again')
+        self.age_board(time.time() - 10)
+        self.log_abort()
+        self.assertEqual(self.refresh(), 'done')
+
+    def test_a_board_another_agent_took_during_verify_is_left_alone(self):
+        board = self.home / '.claude/agent-state' / SESSION
+        for rc, red in ((0, None), (1, True)):           # (a rename let another agent reuse the name)
+            self.gate_prompt()
+            got = self.gate_stop(rc=rc, VERIFY_WRAP=str(board), VERIFY_WRAP_AS='needs')
+            self.assertEqual(got[:2], ('needs', None), rc)
+            self.assertEqual(self.facts().get('red'), red, rc)
+
+    def test_a_log_copilot_is_still_writing_never_lets_red_block(self):
+        self.gate_prompt()
+        board, block, stderr = self.gate_stop(rc=1, VERIFY_PARTIAL=str(self.events))
+        self.assertEqual((board, block), ('needs', None))
+        self.assertIn('Ctrl+C log could not be read for certain', stderr)
+        self.events.write_text('')
+        self.gate_prompt('the human')
+        self.assertEqual(self.gate_stop(rc=0, VERIFY_PARTIAL=str(self.events))[:2], ('done', None))
+
+    def test_a_subagent_stop_never_verifies(self):
+        self.gate_prompt()
+        self.run_hook('Stop', self.stop(agent_id='task-1'), VERIFY_RC='1')
+        self.assertEqual((self.board(), self.verify_runs()), ('working', []))
+
+    def test_a_ctrl_c_in_a_fix_turn_surfaces_needs_not_done(self):
+        self.gate_prompt()
+        _, block, _ = self.gate_stop(rc=1)
+        self.gate_prompt(block['reason'])
+        self.age_board(time.time() - 10)
+        self.log_abort()
+        self.assertEqual(self.refresh(), 'needs')
+        self.assertEqual((self.facts()['held'], self.facts().get('tries', 0)), (True, 3))
+
+    def test_a_ctrl_c_after_a_green_ends_done(self):
+        self.gate_prompt()
+        _, block, _ = self.gate_stop(rc=1)
+        self.gate_prompt(block['reason'])
+        self.gate_stop(rc=0)
+        self.gate_prompt('the human')
+        self.age_board(time.time() - 10)
+        self.log_abort()
+        self.assertEqual(self.refresh(), 'done')
+        # (also when the next turn's prompt hook was missed and a root tool started it)
+        self.gate_prompt('again')
+        self.gate_stop(rc=0)
+        self.run_hook('PreToolUse', self.tool('PreToolUse', 'call_x'))
+        self.assertEqual(self.board(), 'working')
+        self.age_board(time.time() - 10)
+        self.log_abort()
+        self.assertEqual(self.refresh(), 'done')
+
+    def test_a_ctrl_c_after_a_human_prompt_on_a_red_tree_surfaces_needs(self):
+        for rc in (1, 3):                              # red, or never verified honestly
+            self.gate_prompt()
+            self.gate_stop(rc=rc)
+            self.gate_prompt('the human')              # a fresh allowance, not a green tree
+            self.assertEqual(self.facts().get('tries', 0), 0)
+            self.age_board(time.time() - 10)
+            self.log_abort()
+            self.assertEqual(self.refresh(), 'needs', rc)
+
+    def test_a_dropped_prompt_after_a_hold_still_lets_green_be_done(self):
+        self.gate_prompt()
+        for _ in range(2):
+            _, block, _ = self.gate_stop(rc=1)
+            self.gate_prompt(block['reason'])
+        self.assertEqual(self.gate_stop(rc=1)[:2], ('needs', None))      # held
+        self.run_hook('UserPromptSubmit', self.pascal('UserPromptSubmit', prompt='go on'),
+                      DISPLAY_FAIL='1')                                   # dropped
+        self.assertEqual(self.gate_stop(rc=1)[:2], ('needs', None))      # still capped: no block
+        self.assertEqual(self.gate_stop(rc=0)[:2], ('done', None))       # green was observed
+
+    def test_an_undecided_verify_surfaces_needs_without_any_ctrl_c(self):
+        self.gate_prompt()
+        facts = self.facts()
+        facts.update(verifying=time.time_ns() - 10**9, tries=1)          # the hook never came back
+        self.facts_path().write_text(json.dumps(facts))
+        self.age_board(time.time() - 10)
+        self.assertEqual(self.refresh(), 'needs')
+        self.assertEqual((self.facts()['held'], self.facts()['tries']), (True, 3))
+
+    def test_the_refresh_waits_for_verify_then_surfaces_an_undecided_one(self):
+        self.gate_prompt()
+        facts = self.facts()
+        facts.update(verifying=time.time_ns() + 100 * 10**9, tries=1)
+        self.facts_path().write_text(json.dumps(facts))
+        self.age_board(time.time() - 10)
+        self.log_abort()
+        self.assertEqual(self.refresh(), 'working')     # the gate will decide
+        facts = self.facts()
+        facts['verifying'] = time.time_ns() - 10**9     # the hook never came back
+        self.facts_path().write_text(json.dumps(facts))
+        self.assertEqual(self.refresh(), 'needs')
+        self.assertNotIn('verifying', self.facts())
+
+
 class PluginTests(CopilotCase):
     def commands(self):
         hooks = json.loads((PLUGIN / 'hooks.json').read_text())['hooks']
         self.assertEqual(set(hooks), WIRED)
         for event, entries in hooks.items():
             self.assertEqual(len(entries), 1)
-            self.assertEqual((entries[0]['type'], entries[0]['timeoutSec']), ('command', 5))
+            # Stop runs the verify gate: its window is the hook's VERIFY_WINDOW.
+            window = int(re.search(r'^VERIFY_WINDOW = (\d+)', HOOK.read_text(), re.M)[1])
+            self.assertEqual((entries[0]['type'], entries[0]['timeoutSec']),
+                             ('command', window if event == 'Stop' else 5))
         return {event: entries[0]['bash'] for event, entries in hooks.items()}
 
     def test_every_command_drains_and_exits_zero_even_without_the_hook(self):

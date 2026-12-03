@@ -3,8 +3,10 @@
 
 Codex: only a terminal capacity error immediately followed by Codex's empty
 prompt qualifies. Copilot CLI: only a Ctrl+C `abort` record in the session's own
-event log, newer than every event the hook has seen and not followed by a new turn.
-Never infer completion or inactivity from elapsed time or CPU usage.
+event log, newer than every event the hook has seen and not followed by a new turn
+(shown as needs until the verify gate has seen the tree green again), and a verify
+gate decision that never landed by its deadline (needs). Never infer completion or
+inactivity from elapsed time or CPU usage.
 """
 import calendar
 import contextlib
@@ -28,6 +30,7 @@ CAPACITY = '⚠ Selected model is at capacity. Please try a different model.'
 TURN_EVENTS = {'user.message', 'assistant.turn_start', 'tool.execution_start',
                'tool.execution_complete', 'abort'}
 TAIL_BYTES = 256 * 1024
+COPILOT_CAP = 3   # the Copilot verify gate's attempt cap (read by bin/copilot-state-hook)
 
 
 @contextlib.contextmanager
@@ -208,39 +211,50 @@ def iso_ns(value):
     return seconds * 1_000_000_000 + int((match[2] or '0').ljust(9, '0'))
 
 
-def last_turn_event(path):
-    """The newest turn record in the tail of a Copilot events.jsonl, or None when the
-    tail cannot be read with certainty (its last record is unfinished, or a newer record
-    does not parse; a window that starts mid-record never parses as one). Records split
-    on LF bytes only: JSON strings may hold U+2028, which str.splitlines() would treat
-    as a line break."""
+def turn_tail(path):
+    """(the newest turn record in the tail of a Copilot events.jsonl or None, whether the
+    tail was read with certainty). It is not when its last record is unfinished (Copilot
+    may be writing it), a newer record does not parse, or the window holds no turn record
+    but left earlier bytes unread; a window that starts mid-record
+    never parses as one. Records split on LF bytes only: JSON strings may hold U+2028,
+    which str.splitlines() would treat as a line break."""
     with path.open('rb') as log:
-        log.seek(max(0, log.seek(0, os.SEEK_END) - TAIL_BYTES))
+        start = max(0, log.seek(0, os.SEEK_END) - TAIL_BYTES)
+        log.seek(start)
         lines = log.read(TAIL_BYTES).split(b'\n')
     if lines[-1]:
-        return None
+        return None, False
     for raw in reversed(lines[:-1]):
         if not raw.strip():
             continue
         try:
             event = json.loads(raw)
         except ValueError:
-            return None
+            return None, False
         if not isinstance(event, dict) or not isinstance(event.get('type'), str):
-            return None
+            return None, False
         if event['type'] in TURN_EVENTS:
-            return event
-    return None
+            return event, True
+    return None, start == 0   # no turn record in a window that left earlier bytes unread
 
 
-def copilot_abort(path, after_ns):
-    """The Ctrl+C abort that ends the log's last turn, if it is newer than after_ns."""
-    event = last_turn_event(path)
+def last_turn_event(path):
+    """The newest turn record, or None when there is none or the tail is uncertain."""
+    return turn_tail(path)[0]
+
+
+def abort_record(event, after_ns):
+    """event, if it is a Ctrl+C abort newer than after_ns; else None."""
     if (not event or event['type'] != 'abort' or not isinstance(event.get('data'), dict)
             or event['data'].get('reason') != 'user_initiated'):
         return None
     stamp = iso_ns(event.get('timestamp'))
     return event if stamp is not None and stamp > after_ns else None
+
+
+def copilot_abort(path, after_ns):
+    """The Ctrl+C abort that ends the log's last turn, if it is newer than after_ns."""
+    return abort_record(last_turn_event(path), after_ns)
 
 
 def reconcile_copilot(live):
@@ -249,12 +263,18 @@ def reconcile_copilot(live):
     log an `abort` record: when that is the log's last turn record and newer than the
     newest hook event the session's facts have seen, the turn ended. Only a board whose
     last write was the Copilot hook's counts: stale facts (a killed pane's SessionEnd is
-    dropped) must never end another agent's turn in that session."""
+    dropped) must never end another agent's turn in that session.
+    In a verify-gated repo the Stop hook decides a Ctrl+C during verify itself, so the
+    refresh waits out its deadline; a turn interrupted before the gate has seen the
+    tree green again (or whose verify never landed) surfaces as needs, never done."""
     for session in sorted(live):
         try:
             state = copilot_load(session)
-            events, seen = state.get('events'), state.get('last_ns')
-            if not events or type(seen) is not int:
+            events, seen, verifying = state.get('events'), state.get('last_ns'), state.get('verifying')
+            if type(verifying) is int and verifying > time.time_ns():
+                continue   # the gate is verifying and will decide
+            expired = type(verifying) is int
+            if not (events or expired) or type(seen) is not int:
                 continue
             path = STATE / session
             before = snapshot(path)
@@ -262,14 +282,17 @@ def reconcile_copilot(live):
                     or before[1] != state.get('board_ns')
                     or time.time() - before[1] / 1e9 < 3):   # let in-flight hooks land
                 continue
-            event = copilot_abort(Path(events), seen)
-            if event is None:
+            if not expired and copilot_abort(Path(events), seen) is None:
                 continue
+            red = expired or state.get('held') or state.get('red')
             with state_lock(session, wait=1):
                 if snapshot(path) != before or copilot_load(session) != state:
                     continue   # a hook or a wrap wrote since
+                state.pop('verifying', None)
                 state.update(active=False, ended=True, open={}, needs=[])
-                path.write_text('done\n')
+                if red:
+                    state.update(held=True, red=True, tries=COPILOT_CAP)
+                path.write_text('needs\n' if red else 'done\n')
                 copilot_save(session, state)
         except Exception:
             continue   # one bad session must not stop the refresh for the rest

@@ -10,12 +10,20 @@ cannot place (tmux does not name the pane's session in time, or the board lock s
 busy); the board catches up on the next event. The session's turn facts live in
 ~/.falken/copilot/, read and written under the board lock that tmux-state-sync shares,
 and the board shows the word they imply:
-    needs   - a permission prompt or a question is waiting on the human
+    needs   - a permission prompt or a question is waiting on the human, or the
+              verify gate surfaced a tree it could not get green
     working - a turn is running
     done    - the turn ended
     idle    - nothing has happened yet in this conversation
-`wrapped` stays until a human prompt. Copilot sessions are not verify-gated yet.
-It prints nothing to stdout and always exits 0: Copilot fails a preToolUse hook closed.
+`wrapped` stays until a human prompt.
+
+In a repo that opts into the verify gate (a `falken` key in package.json), the root's
+Stop runs bin/falken-verify outside the lock and decides under it: green -> done; red ->
+the stop is blocked (stdout JSON is the only thing Copilot honors) on attempts 1 and 2,
+and the third red -> needs; anything it cannot settle -> needs. Copilot delivers a block's reason as the
+next prompt, so each reason carries a nonce that marks that prompt as the gate's own.
+Until a verify comes back green, the facts keep `red`: a Ctrl+C then surfaces needs.
+It prints nothing else to stdout and always exits 0: Copilot fails a preToolUse hook closed.
 """
 import sys
 
@@ -27,12 +35,21 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import subprocess
+import tempfile
 import time
+
+STARTED = time.time_ns()   # the hook's start: Copilot's Stop timeout runs from about here
 
 EVENTS = {'SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse',
           'PostToolUseFailure', 'notification', 'Stop', 'SessionEnd'}
 ASK_TOOLS = {'AskUserQuestion', 'ask_user'}
+VERIFY_WINDOW = 360         # s: the Stop hook's timeoutSec in copilot-plugin/hooks.json
+VERIFY_TIMEOUT = 330        # s: the verify backstop, so the decision lands inside that window
+PENDING_MAX = 8             # gate blocks whose continuation has not arrived yet
+# Terminal controls: CSI (colors), OSC (hyperlinks, titles), then any other control byte.
+ANSI = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|[\x00-\x08\x0b-\x1f\x7f]')
 
 
 def load_sync():
@@ -51,6 +68,56 @@ def text(payload, *keys):
         if isinstance(value, str) and value:
             return value
     return ''
+
+
+def gated_root(cwd):
+    """The repo root (first directory up from cwd holding .git) when its package.json
+    opts into the verify gate with a `falken` key, as for the Claude and Codex gates."""
+    if not cwd:
+        return None
+    cwd = Path(os.path.abspath(cwd))
+    for directory in (cwd, *cwd.parents):
+        if directory == Path('/'):
+            return None
+        if (directory / '.git').exists():
+            manifest = directory / 'package.json'
+            if not manifest.is_file():
+                return None   # (as Codex: only a regular file; a FIFO would stall the lock)
+            try:
+                data = json.loads(manifest.read_text())
+            except (OSError, ValueError):
+                return None
+            return directory if isinstance(data, dict) and 'falken' in data else None
+    return None
+
+
+def run_verify(root):
+    """(exit code, output) from the falken-verify beside this hook; (None, why) when it
+    cannot be run or overruns the backstop."""
+    verifier = Path(__file__).resolve().parent / 'falken-verify'
+    if not os.access(verifier, os.X_OK):
+        return None, 'falken-verify is missing'
+    # Output goes to a file, not a pipe: a process the chain leaves behind holding the
+    # pipe open must not turn a finished verify into a timeout.
+    try:
+        output = tempfile.TemporaryFile()
+    except OSError as error:
+        return None, f'falken-verify could not capture output: {error}'
+    with output:
+        try:
+            result = subprocess.run([str(verifier), str(root)], stdin=subprocess.DEVNULL,
+                                    stdout=output, stderr=subprocess.STDOUT,
+                                    cwd=root, timeout=VERIFY_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            return None, f'falken-verify did not finish within {VERIFY_TIMEOUT} s'
+        except OSError as error:
+            return None, f'falken-verify could not start: {error}'
+        try:
+            output.seek(max(0, output.seek(0, os.SEEK_END) - 64 * 1024))
+            tail = output.read(64 * 1024)
+        except OSError as error:
+            return None, f'falken-verify output could not be read: {error}'
+        return result.returncode, ANSI.sub('', tail.decode('utf-8', 'replace'))
 
 
 def tmux_session(pane):
@@ -91,7 +158,8 @@ class Hook:
         # The newest event the facts have seen, by its own send time: the Ctrl+C
         # reconcile needs an abort newer than it.
         state['last_ns'] = max(self.sent, state.get('last_ns') or 0)
-        value = ('needs' if state.get('needs') else 'working' if state.get('active')
+        value = ('needs' if state.get('needs') or state.get('held')
+                 else 'working' if state.get('active') or state.get('verifying')
                  else 'done' if state.get('ended') else 'idle')
         try:
             current, written = self.board.read_text().strip(), self.board.stat().st_mtime_ns
@@ -128,8 +196,26 @@ class Hook:
     def UserPromptSubmit(self):
         if self.marked():
             return   # only the human's prompt starts a turn (or clears a wrap)
+        same = self.state.get('sid') == self.sid and not self.state.get('closed')
+        tries, pending = self.state.get('tries', 0), list(self.state.get('pending') or []) if same else []
+        # A verify still marked as running when a prompt arrives never landed its decision
+        # (hooks run one at a time): the tree was not seen green.
+        red = same and (self.state.get('red') or type(self.state.get('verifying')) is int)
+        prompt = text(self.payload, 'prompt')
+        nonce = next((n for n in pending if n in prompt), None)
         self.begin()
         self.state['active'] = True
+        if red:
+            self.state['red'] = True   # the gate's last word on the tree stands until a green
+        if nonce:
+            # The gate's own block, delivered as a prompt: the chain goes on, a wrap stays.
+            pending.remove(nonce)
+            self.state.update(tries=tries, pending=pending)
+            self.publish()
+            return
+        if pending:
+            # A prompt typed while the gate verified runs before the gate's continuation.
+            self.state['pending'] = pending
         self.publish(human=True)
 
     def PreToolUse(self):
@@ -141,6 +227,8 @@ class Hook:
                 return   # no subagent tracking once the root turn has stopped
             # The root agent runs tools only inside a turn, so its prompt hook was missed.
             self.state.update(active=True, ended=False, turn_ns=self.sent)
+            if type(self.state.pop('verifying', None)) is int:
+                self.state['red'] = True   # that verify never landed: the tree was not seen green
         self.state['open'][tool] = self.sent
         if text(self.payload, 'tool_name', 'toolName') in ASK_TOOLS:
             self.state['needs'].append(tool)   # a question waits on the human until answered
@@ -175,9 +263,93 @@ class Hook:
         # the turn's end. The root's stop forgets every tool (a denied prompt fires no
         # tool hook, so its needs ends here); subagent work after it is not tracked.
         if not self.live() or self.child():
-            return
-        self.state.update(active=False, ended=True, open={}, needs=[])
+            return None
+        root = gated_root(text(self.payload, 'cwd'))
+        current = self.board.read_text().strip() if self.board.exists() else None
+        if root is None or current == 'wrapped':
+            if root is None:
+                for key in ('red', 'held', 'tries', 'verifying'):
+                    self.state.pop(key, None)   # not gated (any more): no gate result stands
+            self.state.update(active=False, ended=True, open={}, needs=[])
+            self.publish()
+            return None
+        # Verify runs outside the lock; the board keeps working meanwhile.
+        token = STARTED + VERIFY_WINDOW * 10**9
+        self.state.pop('held', None)   # each verify decides afresh (a prompt may have been dropped)
+        self.state.update(active=False, ended=False, open={}, needs=[], verifying=token,
+                          tries=self.state.get('tries', 0) + 1)
         self.publish()
+        return root, token
+
+    def finish(self, token, result):
+        """Stop's decision once verify has run, under the lock. Returns the block, if any."""
+        state = self.state
+        if (state.get('sid') != self.sid or state.get('closed')
+                or state.get('verifying') != token):
+            return None   # the turn moved on while verify ran
+        del state['verifying']
+        state.update(active=False, ended=True)
+        code, output = result
+        try:
+            written = self.board.stat().st_mtime_ns
+        except FileNotFoundError:
+            written = None
+        if written != state.get('board_ns'):
+            # Someone else wrote the board while verify ran (the human's wrap, or another
+            # agent after a rename reused the name): leave it and never block, but the
+            # result stands for a later Ctrl+C.
+            if code == 0:
+                state['tries'] = 0
+                state.pop('red', None)
+            else:
+                state['red'] = True
+            return None
+        aborted = None
+        unread = not state.get('events')   # (a relative COPILOT_HOME: a Ctrl+C cannot be seen)
+        if state.get('events'):
+            try:
+                event, certain = self.sync.turn_tail(Path(state['events']))
+            except OSError:
+                event, certain = None, False
+            if certain:
+                aborted = self.sync.abort_record(event, self.sent)
+                # Copilot stamps to the millisecond: a Ctrl+C stamped with the Stop's own
+                # time cannot be ordered against it.
+                unread = not aborted and bool(self.sync.abort_record(event, self.sent - 1))
+            else:
+                unread = True   # a Ctrl+C cannot be ruled out, and Copilot would ignore a block
+        if aborted:
+            # Ctrl+C during verify (Copilot ignores a block after it): the reconcile must
+            # not act on this abort again.
+            state['last_ns'] = max(state.get('last_ns') or 0, self.sync.iso_ns(aborted['timestamp']))
+        if code == 0:
+            state['tries'] = 0
+            state.pop('red', None)
+            self.publish()
+            return None
+        state['red'] = True   # not green: a Ctrl+C before the next green must not show done
+        pending = list(state.get('pending') or [])
+        if (code is not None and code not in (2, 3) and not aborted and not unread
+                and state['tries'] < self.sync.COPILOT_CAP and len(pending) < PENDING_MAX):
+            nonce = f'falken-gate-{secrets.token_hex(6)}'
+            state['pending'] = pending + [nonce]
+            state.update(active=True, ended=False)
+            self.publish()
+            note = (f'--- falken gate [{nonce}]: verify RED (attempt {state["tries"]}/{self.sync.COPILOT_CAP}). '
+                    'Fix it, then finish; the gate re-checks on stop. ---')
+            return {'decision': 'block', 'reason': output.rstrip()[-4096:] + '\n\n' + note}
+        # Held until a human prompt; a late continuation re-verifies but never blocks.
+        why = ('verify RED after a Ctrl+C' if aborted and code not in (None, 2, 3)
+               else 'verify RED and the Ctrl+C log could not be read for certain' if unread and code not in (None, 2, 3)
+               else f'verify RED with {PENDING_MAX} gate blocks unanswered' if code not in (None, 2, 3)
+               and state['tries'] < self.sync.COPILOT_CAP
+               else f'verify still RED after {min(state["tries"], self.sync.COPILOT_CAP)} attempts' if code not in (None, 2, 3)
+               else 'verify could not run honestly')
+        state.update(held=True, tries=self.sync.COPILOT_CAP)
+        self.publish()
+        print(output.rstrip()[-2048:] + f'\n--- falken gate: {why}; surfacing as needs. ---',
+              file=sys.stderr)
+        return None
 
     def SessionEnd(self):
         # /exit or tmux kill-pane (after which tmux cannot name the session, so the end
@@ -214,10 +386,30 @@ def main():
     try:
         with sync.state_lock(session, wait=2):
             hook = Hook(sync, session, payload, sid, sent)
-            getattr(hook, event)()
+            gate = getattr(hook, event)()
             sync.copilot_save(session, hook.state)
     except TimeoutError:
-        pass   # the board catches up on the next event
+        return   # the board catches up on the next event
+    if not gate:
+        return
+    root, token = gate
+    result = run_verify(root)
+    try:
+        with sync.state_lock(session, wait=10):
+            hook = Hook(sync, session, payload, sid, sent)
+            try:
+                block = hook.finish(token, result)
+            except Exception:
+                # Never leave the board working on an unknown result.
+                hook.state.pop('verifying', None)
+                hook.state.update(active=False, ended=True, held=True, red=True, tries=sync.COPILOT_CAP)
+                hook.publish()
+                block = None
+            sync.copilot_save(session, hook.state)
+    except TimeoutError:
+        return   # undecided: the verifying deadline lapses and the refresh surfaces needs
+    if block:
+        print(json.dumps(block))   # only once the nonce it carries is saved
 
 
 if __name__ == '__main__':
