@@ -130,22 +130,35 @@ TAB=$(printf '\t')
 W1='█▀▀▀ ▄▀▀▄ █    █ ▄▀ █▀▀▀ █▄ █'
 W2='█▀▀  █▀▀█ █    █▀▄  █▀▀  █ ▀█'
 W3='▀    ▀  ▀ ▀▀▀▀ ▀  ▀ ▀▀▀▀ ▀  ▀'
+# Phone-sized popup (the binding opens it full screen under 100 columns): a 2-row wordmark,
+# short status and hint line, and no fzf frame, so the list gets every column.
+COLS=$(stty size 2>/dev/null </dev/tty | cut -d' ' -f2)   # not tput: with stderr muted it reports 80
+case "$COLS" in ''|0|*[!0-9]*) COLS=80 ;; esac   # no tty, no stty, or 0 0: assume wide
+NARROW=0; [ "$COLS" -lt 70 ] && NARROW=1
 # feldd-cc live/offline status, tucked to the LOWER-RIGHT of the FALKEN wordmark (its baseline row).
 FSTAT=""
 if [ -f "$HOME/.claude/feldd-status" ]; then
   case "$(cat "$HOME/.claude/feldd-status" 2>/dev/null)" in
     live)     FSTAT=$'\033[38;5;78m● feldd-cc live\033[0m' ;;
-    nodevice) FSTAT=$'\033[38;5;178m◐ feldd-cc · SP-1 disconnected\033[0m' ;;
+    nodevice) FSTAT=$'\033[38;5;178m◐ feldd-cc · SP-1 disconnected\033[0m'
+              [ "$NARROW" = 1 ] && FSTAT=$'\033[38;5;178m◐ SP-1 unplugged\033[0m' ;;
     *)        FSTAT=$'\033[38;5;240m○ feldd-cc offline\033[0m' ;;
   esac
 fi
-FOOTER="$W1"$'\n'"$W2"$'\n'"$W3"
-[ -n "$FSTAT" ] && FOOTER="$W1"$'\n'"$W2"$'\n'"$W3""  $FSTAT"
-HDR='↑↓ move · search · ^F all/active/dormant · f:… ⏎ custom filter · ⏎ jump · ^W wrap · ^X kill · esc'
+if [ "$NARROW" = 1 ]; then
+  FOOTER='█▀▀ ▄▀█ █   █▄▀ █▀▀ █▄ █'$'\n''█▀  █▀█ █▄▄ █ █ ██▄ █ ▀█'
+  HDR='⏎ jump · ^F filter · ^W wrap · ^X kill'
+  BORDER=none
+else
+  FOOTER="$W1"$'\n'"$W2"$'\n'"$W3"
+  HDR='↑↓ move · search · ^F all/active/dormant · f:… ⏎ custom filter · ⏎ jump · ^W wrap · ^X kill · esc'
+  BORDER=rounded
+fi
+[ -n "$FSTAT" ] && FOOTER="$FOOTER  $FSTAT"
 INITP=$("$self" --prompt "$(cat "$HOME/.claude/falken-switcher-filter" 2>/dev/null | tr -d '\n')")   # remembered filter
 pick=$("$self" --list | fzf --ansi --no-sort --reverse \
     --delimiter="$TAB" --with-nth=1 \
-    --height=100% --border=rounded --color='border:240,footer:178,prompt:178,pointer:178,info:246' \
+    --height=100% --border="$BORDER" --color='border:240,footer:178,prompt:178,pointer:178,info:246' \
     --footer="$FOOTER" --footer-border=line \
     --prompt="$INITP" --pointer='▶' --info=inline \
     --header="$HDR" \
