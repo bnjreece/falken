@@ -19,6 +19,7 @@ holds a half-typed draft, refuses a busy one unless --queue is given, and
 refuses any word listed in ~/.falken/fv-blocked-words (one per line, kept
 outside the repo). Every line fv prints has those words redacted.
 """
+import ctypes
 import difflib
 import fcntl
 import glob
@@ -287,13 +288,81 @@ def same_start(info):
     return want in seen
 
 
+def exe_path(pid):
+    """The file the kernel is running as PID (not its argv[0], which any program can set)."""
+    if sys.platform == 'darwin':
+        try:
+            lib = ctypes.CDLL('/usr/lib/libproc.dylib')
+            buf = ctypes.create_string_buffer(4096)
+            n = lib.proc_pidpath(ctypes.c_int(pid), buf, ctypes.c_uint32(4096))
+        except (OSError, AttributeError, ValueError):
+            return None
+        return os.fsdecode(buf.raw[:n]) if n > 0 else None
+    try:
+        return os.readlink('/proc/%d/exe' % pid)
+    except (OSError, ValueError):
+        return None
+
+
+# Where each agent's own executable is installed. Claude Code's native installer keeps every
+# version under ~/.local/share/claude/versions. More places, one "KIND /absolute/path" per line:
+# ~/.falken/fv-agent-roots. Agents run by node or bun are not accepted: the kernel only knows the
+# runtime, and the script shown in ps is whatever the process says it is.
+AGENT_NAMES = {'claude': 'Claude Code', 'codex': 'Codex', 'copilot': 'Copilot CLI'}
+AGENT_ROOTS = {
+    'claude': ['~/.local/share/claude/versions', '~/.claude/local/node_modules/@anthropic-ai/claude-code',
+               '/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code',
+               '/usr/local/lib/node_modules/@anthropic-ai/claude-code'],
+}
+
+
+def agent_roots(kind):
+    roots = list(AGENT_ROOTS.get(kind, ()))
+    try:
+        with open(os.path.join(FALKEN_DIR, 'fv-agent-roots'), encoding='utf-8') as f:
+            for line in f:
+                words = line.split(None, 1)
+                if len(words) == 2 and words[0] == kind:
+                    roots.append(words[1].strip())
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):            # ValueError covers bad UTF-8
+        raise Refuse('Not sent: ~/.falken/fv-agent-roots could not be read as UTF-8 text.')
+    out = []
+    for r in roots:
+        r = os.path.expanduser(r)
+        if os.path.isabs(r) and os.path.isdir(r):
+            out.append(os.path.realpath(r))
+    return out
+
+
+def inside(path, roots):
+    path = os.path.realpath(path)
+    return any(path == r or path.startswith(r.rstrip(os.sep) + os.sep) for r in roots)
+
+
+def genuine(pid, kind):
+    """PID's executable, as the kernel knows it, lies under one of KIND's install roots. A program
+    that only calls itself "claude" (argv[0], or a title a runtime sets) is not KIND."""
+    exe = exe_path(pid)
+    roots = agent_roots(kind)
+    return bool(exe and roots and inside(exe, roots))
+
+
 def transcript_path(session_id):
     hits = glob.glob(os.path.join(CLAUDE_PROJECTS, '*', glob.escape(str(session_id)) + '.jsonl'))
     return max(hits, key=os.path.getmtime) if hits else None
 
 
 def agent_of(p, table):
-    """('claude', transcript or None) | ('codex', None) | ('copilot', None) | ('shell', None).
+    kind, transcript, _ = agent_pid(p, table)
+    return kind, transcript
+
+
+def agent_pid(p, table):
+    """agent_of(), plus the agent's pid (None for a shell).
+
+    ('claude', transcript or None) | ('codex', None) | ('copilot', None) | ('shell', None).
 
     Only the pane's foreground process group counts, so an agent suspended or started in the
     background of a shell, or a shell the agent dropped to, does not make the pane an agent. A
@@ -312,13 +381,13 @@ def agent_of(p, table):
                 found = (pid, prog, None)
                 break
     if found is None:
-        return 'shell', None
+        return 'shell', None, None
     pid, kind, info = found
     # Everything else in the foreground must be the agent's own children (its tools, MCP servers).
     # Anything beside it, such as a pager the agent's output is piped into, may be what reads keys.
     if not fg <= descendants(pid, table):
-        return 'shell', None
-    return kind, (transcript_path(info['sessionId']) if info else None)
+        return 'shell', None, None
+    return kind, (transcript_path(info['sessionId']) if info else None), pid
 
 
 def resolve(name, names, strict):
@@ -866,12 +935,16 @@ def _ready(name, kind_needed, queue, typed, cursor=None, pane=None):
         raise Refuse('Not sent: more than one tmux session answers to %s.' % name)
     if p['sync']:
         raise Refuse('Not sent: %s has synchronized panes, so the keys would reach other panes too.' % name)
-    kind, _ = agent_of(p, ps_table())
+    table = ps_table()
+    kind, _, apid = agent_pid(p, table)
     if kind == 'shell':
         raise Refuse('Not sent: no coding agent owns %s right now, and fv never types into a shell.' % name)
     if kind != 'claude':
         raise Refuse('Not sent: fv types only into Claude Code for now; it cannot yet check what is already '
                      'in the input box of %s (%s).' % (name, kind))
+    if not genuine(apid, kind):
+        raise Refuse('Not sent: fv could not verify the program in %s against the configured %s install '
+                     'directories, so it will not type into it.' % (name, AGENT_NAMES.get(kind, kind)))
     if kind_needed and kind != kind_needed:
         raise Refuse('Not sent: the program in %s changed.' % name)
     if p['in_mode']:
@@ -1035,6 +1108,8 @@ def main(argv):
             out, rc = cmds[argv[0]](argv[1:]), 0
         except Refuse as e:
             out, rc = str(e), 1
+        except Exception:                    # never a raw traceback: it could quote a blocked word
+            out, rc = 'fv hit an unexpected error (%s). Nothing more was done.' % argv[0], 1
     print(redact(out, words))                # every line, errors included
     return rc
 

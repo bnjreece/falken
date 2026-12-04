@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -64,6 +65,25 @@ while IFS= read -r -n1 -d '' ch; do
   draw
 done
 """
+
+
+_INSTALL = None
+
+
+def fake_install():
+    """A directory holding a runnable copy of bash, standing in for an installed Claude Code: fv
+    checks the real executable, so a fixture launched from here passes as Claude and one launched
+    from /bin/bash does not. macOS refuses to run a copied system binary until it is re-signed."""
+    global _INSTALL
+    if _INSTALL is None:
+        d = tempfile.TemporaryDirectory()
+        exe = Path(d.name) / '9.9.9'
+        shutil.copyfile('/bin/bash', exe)          # no copystat: system file flags cannot be copied
+        exe.chmod(0o755)
+        if sys.platform == 'darwin':
+            subprocess.run(['codesign', '-s', '-', '-f', str(exe)], capture_output=True, check=True)
+        _INSTALL = d
+    return Path(_INSTALL.name)
 
 
 def load_fv():
@@ -132,6 +152,9 @@ class FvCase(unittest.TestCase):
         (self.home / '.claude/sessions').mkdir()
         (self.home / '.claude/projects/-proj').mkdir(parents=True)
         (self.home / '.falken').mkdir()
+        versions = self.home / '.local/share/claude'
+        versions.mkdir(parents=True)
+        (versions / 'versions').symlink_to(fake_install())
         self.words = self.home / '.falken/fv-blocked-words'
         self.words.write_text('# private\ncodeword\n')
         self.addCleanup(self.tmux, 'kill-server')
@@ -156,7 +179,8 @@ class FvCase(unittest.TestCase):
         return r.stdout
 
     def new(self, name, draws, argv0, cmd=None, claude=None, state='done'):
-        cmd = cmd or 'exec -a %s bash "$HOME/agent" %s %s "$HOME/typed-%s"' % (argv0, draws, argv0, name)
+        shell = '"$HOME/.local/share/claude/versions/9.9.9"' if argv0 == 'claude' else 'bash'
+        cmd = cmd or 'exec -a %s %s "$HOME/agent" %s %s "$HOME/typed-%s"' % (argv0, shell, draws, argv0, name)
         subprocess.run(['tmux', '-f', '/dev/null', 'new-session', '-d', '-s', name, '-x', '120', '-y', '30', cmd],
                        env=self.env, check=True, timeout=10)
         end = time.time() + 3
@@ -711,6 +735,34 @@ class SendTests(FvCase):
         self.assertIn('sessions named with letters, digits', out)
         self.assertEqual(self.typed('a b', wait=0.5), '')
 
+    def test_a_program_that_only_calls_itself_claude_gets_nothing(self):
+        # Same screen, session record and name as alpha, but the executable is /bin/bash.
+        self.new('delta', 'claude', None, claude='sid-delta',
+                 cmd='exec -a claude bash "$HOME/agent" claude claude "$HOME/typed-delta"')
+        rc, out = self.fv('send', 'delta', 'secret plan')
+        self.assertEqual(rc, 1, out)
+        self.assertIn('could not verify the program in delta against the configured Claude Code install', out)
+        self.assertEqual(self.typed('delta', wait=0.5), '')
+        self.assertIn('delta - done', self.fv('status')[1])      # reading still works
+
+    def test_more_install_places_can_be_listed(self):
+        elsewhere = Path(tempfile.mkdtemp(dir=self.home))
+        (elsewhere / 'claude-bin').symlink_to(fake_install() / '9.9.9')
+        self.new('delta', 'claude', None, claude='sid-delta', state='idle',
+                 cmd='exec -a claude "%s" "$HOME/agent" claude claude "$HOME/typed-delta"' % (elsewhere / 'claude-bin'))
+        (self.home / '.local/share/claude/versions').unlink()
+        self.assertIn('could not verify the program', self.fv('send', 'delta', 'x')[1])
+        (self.home / '.falken/fv-agent-roots').write_bytes(b'claude \xff codeword\n')
+        rc, out = self.fv('send', 'delta', 'x')
+        self.assertEqual(rc, 1)
+        self.assertIn('could not be read as UTF-8', out)
+        self.assertNotIn('Traceback', out)
+        (self.home / '.falken/fv-agent-roots').write_text('# extra\nclaude %s\n' % fake_install())
+        self.start_on_enter('delta')
+        rc, out = self.fv('send', 'delta', 'hello')
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.typed('delta'), 'hello\n')
+
     def test_a_pane_swapped_mid_send_gets_nothing(self):
         fv = self.in_process()
         real_sleep = time.sleep
@@ -794,6 +846,23 @@ class UnitTests(unittest.TestCase):
         self.assertFalse(self.fv.remote(60, table))
         self.assertTrue(self.fv.remote(70, table))
         self.assertFalse(self.fv.remote(12345, table))
+
+    def test_genuine_checks_the_executable_not_argv0(self):
+        fv = self.fv
+        with mock.patch.object(fv, 'agent_roots', return_value=['/opt/claude']), \
+                mock.patch.object(fv.os.path, 'realpath', side_effect=lambda p: p):
+            for exe, cmd, ok in (('/opt/claude/2.1.0', 'claude', True),
+                                 ('/bin/bash', 'claude', False),
+                                 ('/opt/claudex/x', 'claude', False),
+                                 ('/usr/bin/node', 'node /opt/claude/cli.js', False),   # title is not proof
+                                 ('/usr/bin/node', 'claude /opt/claude/missing.js', False),
+                                 (None, 'claude', False)):
+                with mock.patch.object(fv, 'exe_path', return_value=exe):
+                    self.assertEqual(fv.genuine(1, 'claude'), ok, (exe, cmd))
+        p = subprocess.Popen(['/bin/sleep', '5'])
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        self.assertEqual(os.path.realpath(fv.exe_path(p.pid) or ''), os.path.realpath('/bin/sleep'))
 
     def test_foreground_and_program(self):
         table = {10: (1, '-zsh', 10, 20, 'ttys001'), 20: (10, 'claude --resume x', 20, 20, 'ttys001'),
