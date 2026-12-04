@@ -130,8 +130,8 @@ TAB=$(printf '\t')
 W1='█▀▀▀ ▄▀▀▄ █    █ ▄▀ █▀▀▀ █▄ █'
 W2='█▀▀  █▀▀█ █    █▀▄  █▀▀  █ ▀█'
 W3='▀    ▀  ▀ ▀▀▀▀ ▀  ▀ ▀▀▀▀ ▀  ▀'
-# Phone-sized popup (the binding opens it full screen under 100 columns): a 2-row wordmark,
-# short status and hint line, and no fzf frame, so the list gets every column.
+# Phone-sized popup (the binding opens it full screen under 100 columns): a one-line wordmark,
+# short status and hint line, and one cell of padding instead of the fzf frame.
 COLS=$(stty size 2>/dev/null </dev/tty | cut -d' ' -f2)   # not tput: with stderr muted it reports 80
 case "$COLS" in ''|0|*[!0-9]*) COLS=80 ;; esac   # no tty, no stty, or 0 0: assume wide
 NARROW=0; [ "$COLS" -lt 70 ] && NARROW=1
@@ -146,19 +146,19 @@ if [ -f "$HOME/.claude/feldd-status" ]; then
   esac
 fi
 if [ "$NARROW" = 1 ]; then
-  FOOTER='█▀▀ ▄▀█ █   █▄▀ █▀▀ █▄ █'$'\n''█▀  █▀█ █▄▄ █ █ ██▄ █ ▀█'
+  FOOTER=$'\033[1mF A L K E N\033[0m'   # one line: block letters render broken at phone font sizes
   HDR='⏎ jump · ^F filter · ^W wrap · ^X kill'
-  BORDER=none
+  BORDER=none; PADOPT=--padding=1,1,1,1   # a column and a row of air in place of the frame
 else
   FOOTER="$W1"$'\n'"$W2"$'\n'"$W3"
   HDR='↑↓ move · search · ^F all/active/dormant · f:… ⏎ custom filter · ⏎ jump · ^W wrap · ^X kill · esc'
-  BORDER=rounded
+  BORDER=rounded; PADOPT=''   # wide: leave any FZF_DEFAULT_OPTS padding alone
 fi
 [ -n "$FSTAT" ] && FOOTER="$FOOTER  $FSTAT"
 INITP=$("$self" --prompt "$(cat "$HOME/.claude/falken-switcher-filter" 2>/dev/null | tr -d '\n')")   # remembered filter
 pick=$("$self" --list | fzf --ansi --no-sort --reverse \
     --delimiter="$TAB" --with-nth=1 \
-    --height=100% --border="$BORDER" --color='border:240,footer:178,prompt:178,pointer:178,info:246' \
+    --height=100% --border="$BORDER" ${PADOPT:+"$PADOPT"} --color='border:240,footer:178,prompt:178,pointer:178,info:246' \
     --footer="$FOOTER" --footer-border=line \
     --prompt="$INITP" --pointer='▶' --info=inline \
     --header="$HDR" \
