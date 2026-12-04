@@ -1,0 +1,934 @@
+"""fv against a private tmux server (TMUX_TMPDIR, no config), a temporary HOME and fake agents.
+
+Nothing here talks to the real tmux server or the real board: TMUX/TMUX_PANE are dropped
+from the environment so every tmux call lands on the test socket, and every server starts
+with -f /dev/null.
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+FV = ROOT / 'bin/fv'
+
+AGENT = r"""#!/bin/bash
+# agent SCREEN ARGV0 OUT: a stand-in agent named ARGV0. "none" is a plain program (cat). The
+# others draw a screen like an agent's and, if it has an input box, show typed text in it;
+# Enter appends the box's text to OUT.
+mode=$1 out=$3
+[ "$mode" = none ] && exec -a "$2" cat > "$out"
+[ "$mode" = draft ] && buf='half typed' || buf=''
+[ "$mode" = codexdraft ] && buf='old draft'
+home=0; [ "$mode" = spaces ] && buf='  ' && home=1     # spaces in the box, cursor moved before them
+R=$'\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80' P=$'\xe2\x9d\xaf\xc2\xa0' C=$'\xe2\x80\xba '
+draw() {
+  printf '\033[2J\033[H'
+  case $mode in
+    menu) printf 'Do you want to proceed?\r\n\xe2\x9d\xaf 1. Yes\r\n  2. No\r\n'; return ;;
+    codexmenu) printf 'Allow command?\r\n\xe2\x80\xba 1. Yes, proceed\r\n  2. No\r\n'; return ;;
+    picker) printf 'Restore the code to this point?\r\n  Enter to select \xc2\xb7 Esc to cancel\r\n'; return ;;
+    blank) printf 'an editor with no box\r\n'; return ;;
+    codex*) if [ -n "$buf" ]; then printf '%s%s\r\n' "$C" "$buf"
+            else printf '%s\033[2mAsk Codex to do anything\033[0m\r\n' "$C"; fi
+            printf '\r\n\033[2m  model \xc2\xb7 ~\033[0m\r\n'; return ;;
+  esac
+  printf '%s\r\n' "$R"
+  if [ -n "$buf" ]; then printf '%s%s\r\n' "$P" "$buf"
+  elif [ "$mode" = ghost ]; then printf '%s\033[2mcheck the build\033[0m\r\n' "$P"
+  else printf '%s\r\n' "$P"; fi
+  [ "$mode" = draft2 ] && printf '  second row of a draft\r\n'
+  printf '%s\r\n  footer\r\n' "$R"
+  # Like Claude Code, keep the terminal cursor on the text cursor (row 2, after the glyph).
+  [ "$home" = 1 ] && col=3 || col=$((3 + ${#buf}))
+  printf '\033[2;%dH' "$col"
+}
+stty raw -echo
+draw
+while IFS= read -r -n1 -d '' ch; do
+  if [ "$ch" = $'\r' ] || [ "$ch" = $'\n' ]; then
+    printf '%s\n' "$buf" >> "$out"; buf=''
+    name=${out##*typed-}                               # like the agent's hook: submitting starts work
+    [ -f "$HOME/start-on-enter-$name" ] && printf 'working\n' > "$HOME/.claude/agent-state/$name"
+  elif [ "$ch" = $'\x05' ]; then home=0                 # Ctrl-E: end of line
+  elif [ "$ch" = $'\x7f' ]; then buf=${buf%?}
+  else buf+=$ch; fi
+  draw
+done
+"""
+
+
+def load_fv():
+    loader = importlib.machinery.SourceFileLoader('fv_under_test', str(FV))
+    spec = importlib.util.spec_from_loader('fv_under_test', loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+class Chain:
+    """Transcript records linked by uuid/parentUuid the way Claude Code writes them."""
+
+    def __init__(self):
+        self.n, self.last, self.ids = 0, None, {}
+
+    def __call__(self, kind, content=None, parent='auto', key=None, **extra):
+        r = {'type': kind}
+        if content is not None:
+            r['message'] = {'role': 'user' if kind == 'user' else 'assistant', 'content': content}
+        r.update(extra)
+        if kind in ('user', 'assistant', 'attachment', 'system'):
+            self.n += 1
+            r['uuid'] = 'u%d' % self.n
+            r['parentUuid'] = self.last if parent == 'auto' else parent
+            if not r.get('isSidechain'):
+                self.last = r['uuid']
+            if key:
+                self.ids[key] = r['uuid']
+        return json.dumps(r, ensure_ascii=False)
+
+
+def say(text):
+    return [{'type': 'text', 'text': text}]
+
+
+def transcript(c):
+    return [
+        c('ai-title', aiTitle='Old title'),
+        c('user', 'first question'),
+        c('assistant', say('first answer'), key='first'),
+        c('ai-title', aiTitle='Fix the login bug'),
+        c('user', 'please fix the login bug and say codeword when done'),
+        c('assistant', say('Looking at the login code first.')),
+        c('assistant', [{'type': 'thinking', 'thinking': 'hmm'}, {'type': 'tool_use', 'name': 'Bash', 'input': {}}]),
+        c('user', [{'type': 'tool_result', 'content': 'ok'}]),
+        c('user', '<system-reminder>noise</system-reminder>'),
+        c('user', 'meta note', isMeta=True),
+        c('assistant', say('side agent text'), isSidechain=True),
+        c('assistant', say('Fixed the login bug. The codeword stays out.')),
+        'not json at all',
+    ]
+
+
+class FvCase(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.home = Path(self.temp.name)
+        sock = self.home / 'sock'
+        sock.mkdir()
+        self.env = {k: v for k, v in os.environ.items() if k not in ('TMUX', 'TMUX_PANE')}
+        self.env.update(HOME=str(self.home), TMUX_TMPDIR=str(sock))
+        self.board = self.home / '.claude/agent-state'
+        self.board.mkdir(parents=True)
+        (self.home / '.claude/sessions').mkdir()
+        (self.home / '.claude/projects/-proj').mkdir(parents=True)
+        (self.home / '.falken').mkdir()
+        self.words = self.home / '.falken/fv-blocked-words'
+        self.words.write_text('# private\ncodeword\n')
+        self.addCleanup(self.tmux, 'kill-server')
+        agent = self.home / 'agent'
+        agent.write_text(AGENT)
+        agent.chmod(0o755)
+        # alpha: Claude Code (session file + transcript); beta: Codex; gamma: no agent at all.
+        self.new('alpha', 'claude', 'claude', claude='sid-alpha')
+        self.new('beta', 'codex', 'codex')
+        self.new('gamma', 'none', 'cat')
+        pane = self.tmux('list-panes', '-t', '=alpha:', '-F', '#{pane_id}').strip()
+        # A stale record for the same pane (dead pid) must be ignored.
+        (self.home / '.claude/sessions/999999.json').write_text(json.dumps(
+            {'pid': 999999, 'sessionId': 'sid-dead', 'startedAt': 9, 'tmux': 'alpha:@0.' + pane}))
+        self.chain = Chain()
+        self.transcript = self.home / '.claude/projects/-proj/sid-alpha.jsonl'
+        self.transcript.write_text('\n'.join(transcript(self.chain)) + '\n')
+
+    def tmux(self, *args):
+        r = subprocess.run(['tmux', '-f', '/dev/null'] + list(args), env=self.env, capture_output=True,
+                           text=True, timeout=10)
+        return r.stdout
+
+    def new(self, name, draws, argv0, cmd=None, claude=None, state='done'):
+        cmd = cmd or 'exec -a %s bash "$HOME/agent" %s %s "$HOME/typed-%s"' % (argv0, draws, argv0, name)
+        subprocess.run(['tmux', '-f', '/dev/null', 'new-session', '-d', '-s', name, '-x', '120', '-y', '30', cmd],
+                       env=self.env, check=True, timeout=10)
+        end = time.time() + 3
+        while draws != 'none' and time.time() < end and not self.tmux('capture-pane', '-p', '-t', '=%s:' % name).strip():
+            time.sleep(0.05)
+        if claude:
+            pane, pid = self.tmux('list-panes', '-t', '=%s:' % name, '-F', '#{pane_id} #{pane_pid}').split()
+            (self.home / ('.claude/sessions/%s.json' % pid)).write_text(json.dumps(
+                {'pid': int(pid), 'sessionId': claude, 'cwd': '/proj', 'startedAt': 2, 'tmux': name + ':@0.' + pane}))
+        if state:
+            self.set_state(name, state)
+
+    def append(self, *lines):
+        with self.transcript.open('a', encoding='utf-8') as f:
+            for line in lines:
+                f.write(line + '\n')
+
+    def set_state(self, name, state, age=60):
+        f = self.board / name
+        f.write_text(state + '\n')
+        t = time.time() - age
+        os.utime(f, (t, t))
+
+    def fv(self, *args, timeout=40, stdin=None):
+        r = subprocess.run([str(FV)] + list(args), env=self.env, capture_output=True, text=True, timeout=timeout,
+                           input=stdin)
+        return r.returncode, r.stdout.strip()
+
+    def typed(self, name, wait=3.0):
+        f = self.home / ('typed-' + name)
+        end = time.time() + wait
+        while time.time() < end:
+            if f.exists() and f.read_text():
+                return f.read_text()
+            time.sleep(0.1)
+        return f.read_text() if f.exists() else ''
+
+    def start_on_enter(self, name):
+        (self.home / ('start-on-enter-' + name)).touch()
+
+    def later(self, delay, fn):
+        t = threading.Timer(delay, fn)
+        t.start()
+        self.addCleanup(t.cancel)
+
+    def in_process(self):
+        """fv loaded as a module against this test's HOME and tmux server."""
+        patcher = mock.patch.dict(os.environ, self.env, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return load_fv()
+
+
+class StatusReadTests(FvCase):
+    def test_status_orders_by_urgency_and_reads_the_transcript(self):
+        self.set_state('gamma', 'needs', age=300)
+        self.set_state('beta', 'working')
+        rc, out = self.fv('status')
+        self.assertEqual(rc, 0)
+        lines = out.splitlines()
+        self.assertIn('3 sessions.', lines[0])
+        self.assertIn('Needs you: gamma.', lines[0])
+        self.assertTrue(lines[1].startswith('gamma - needs you for 5m'))
+        self.assertTrue(lines[2].startswith('beta - working'))
+        self.assertIn(' - codex', lines[2])
+        alpha = [l for l in lines if l.startswith('alpha')][0]
+        self.assertIn('claude', alpha)
+        self.assertIn('topic: Fix the login bug', alpha)
+        self.assertIn('last reply: Fixed the login bug.', alpha)
+        self.assertNotIn('codeword', out)
+        self.assertIn('[blocked word]', alpha)
+
+    def test_a_name_that_looks_like_a_path_reads_no_file(self):
+        secret = self.home / 'secret.txt'
+        secret.write_text('do not show\n')
+        self.new(str(secret), 'none', 'cat', state=None)
+        rc, out = self.fv('status')
+        self.assertNotIn('do not show', out)
+        self.set_state('beta', 'weird-state')
+        self.assertIn('beta - in an unknown state', self.fv('status')[1])
+
+    def test_a_reused_pid_does_not_borrow_an_old_transcript(self):
+        pane = self.tmux('list-panes', '-t', '=alpha:', '-F', '#{pane_pid}').strip()
+        f = self.home / ('.claude/sessions/%s.json' % pane)
+        info = json.loads(f.read_text())
+        info['procStart'] = 'Mon Jan  1 00:00:00 2001'
+        f.write_text(json.dumps(info))
+        rc, out = self.fv('read', 'alpha')
+        self.assertNotIn('Fix the login bug', out)
+        self.assertIn('Screen', out)
+
+    def test_stale_needs_reads_as_idle(self):
+        self.set_state('gamma', 'needs', age=9 * 3600)
+        rc, out = self.fv('status')
+        self.assertIn('gamma - idle for 9h', out)
+
+    def test_read_gives_last_prompt_and_reply_and_redacts(self):
+        rc, out = self.fv('read', 'alpha')
+        self.assertEqual(rc, 0)
+        self.assertIn('alpha is done (1m).', out)
+        self.assertIn('Topic: Fix the login bug', out)
+        self.assertIn('Last prompt: please fix the login bug and say [blocked word] when done', out)
+        self.assertIn('Reply (its last message; --full adds the earlier ones):\nFixed the login bug.', out)
+        for absent in ('Looking at the login code', 'side agent text', 'first answer', 'codeword', 'noise'):
+            self.assertNotIn(absent, out)
+
+    def test_read_while_working_shows_previous_reply(self):
+        self.append(self.chain('user', 'next task'))
+        self.set_state('alpha', 'working')
+        rc, out = self.fv('read', 'alpha')
+        self.assertIn('Last prompt: next task', out)
+        self.assertIn('No reply to that prompt yet; it is still working.', out)
+        self.assertIn('Previous reply:\nFixed the login bug.', out)
+
+    def test_long_reply_is_clipped_unless_full(self):
+        long = ''.join('Sentence number %d is here. ' % i for i in range(200))
+        self.append(self.chain('user', 'long one ' + 'x' * 600), self.chain('assistant', say(long)))
+        rc, out = self.fv('read', 'alpha')
+        self.assertIn('more characters; fv read alpha --full for all of it)', out)
+        self.assertLess(len(out), 2600)
+        rc, full = self.fv('read', 'alpha', '--full')
+        self.assertIn('Sentence number 199 is here.', full)
+        self.assertIn('x' * 600, full)               # --full does not clip the prompt either
+
+    def test_full_read_includes_the_whole_turn(self):
+        rc, out = self.fv('read', 'alpha', '--full')
+        self.assertIn('Reply:\nLooking at the login code first.\n\nFixed the login bug.', out)
+
+    def test_a_rewound_branch_is_skipped(self):
+        self.append(self.chain('user', 'second try', parent=self.chain.ids['first']),
+                    self.chain('assistant', say('second answer')))
+        rc, out = self.fv('read', 'alpha')
+        self.assertIn('Last prompt: second try', out)
+        self.assertIn('Reply:\nsecond answer', out)
+        self.assertNotIn('login', out.split('Topic:')[1].split('\n', 1)[1])
+
+    def test_compaction_is_bridged(self):
+        last = self.chain.last
+        self.append(self.chain('system', subtype='compact_boundary', parent=None, logicalParentUuid=last),
+                    self.chain('user', 'summary of everything', isCompactSummary=True),
+                    self.chain('assistant', say('Carrying on after the summary.')))
+        rc, out = self.fv('read', 'alpha', '--full')
+        self.assertIn('Last prompt: please fix the login bug', out)
+        self.assertIn('Fixed the login bug.', out)
+        self.assertIn('Carrying on after the summary.', out)
+
+    def test_queued_prompts_notifications_and_slash_commands_start_turns(self):
+        self.append(self.chain('attachment', attachment={'type': 'queued_command', 'commandMode': 'prompt',
+                                                         'prompt': 'also update the docs'}),
+                    self.chain('assistant', say('Docs updated.')))
+        self.assertIn('Last prompt: also update the docs\nReply:\nDocs updated.', self.fv('read', 'alpha')[1])
+        self.append(self.chain('user', '<task-notification>\n<task-id>x</task-id>\n</task-notification>'),
+                    self.chain('assistant', say('The background job passed.')))
+        self.assertIn('Last prompt: (a background task finished)\nReply:\nThe background job passed.',
+                      self.fv('read', 'alpha')[1])
+        self.append(self.chain('user', '<command-message>review</command-message>\n'
+                                       '<command-name>/review</command-name>\n<command-args>PR 5</command-args>'),
+                    self.chain('user', 'expanded skill text', isMeta=True),
+                    self.chain('assistant', say('Reviewed.')))
+        self.assertIn('Last prompt: /review PR 5\nReply:\nReviewed.', self.fv('read', 'alpha')[1])
+        self.append(self.chain('user', '<pasted_content>a pasted note</pasted_content> summarize this'),
+                    self.chain('assistant', say('Summary.')))
+        self.assertIn('Last prompt: <pasted_content>a pasted note', self.fv('read', 'alpha')[1])
+
+    def test_an_image_prompt_starts_a_turn(self):
+        image = [{'type': 'image', 'source': {'type': 'base64', 'data': ''}}]
+        self.append(self.chain('user', image), self.chain('assistant', say('That is a cat.')))
+        self.assertIn('Last prompt: [image]\nReply:\nThat is a cat.', self.fv('read', 'alpha')[1])
+        self.append(self.chain('attachment', attachment={'type': 'queued_command', 'commandMode': 'prompt',
+                                                         'prompt': image}),
+                    self.chain('assistant', say('A dog this time.')))
+        self.assertIn('Last prompt: [image]\nReply:\nA dog this time.', self.fv('read', 'alpha')[1])
+
+    def test_help_goes_through_the_word_list_too(self):
+        self.words.write_text('status\n')
+        rc, out = self.fv('help')
+        self.assertEqual(rc, 0)
+        self.assertIn('fv [blocked word]', out)
+        self.words.chmod(0)
+        self.addCleanup(self.words.chmod, 0o600)
+        if os.geteuid() != 0:
+            self.assertEqual(self.fv('help')[0], 1)
+            self.assertEqual(self.fv('bogus')[0], 1)
+
+    def test_a_bash_mode_command_is_a_turn(self):
+        self.append(self.chain('user', '<bash-input>pwd</bash-input>'),
+                    self.chain('user', '<bash-stdout>/proj</bash-stdout><bash-stderr></bash-stderr>'))
+        self.assertIn('Last prompt: !pwd\nReply:\n/proj', self.fv('read', 'alpha')[1])
+        self.append(self.chain('user', '<bash-input>true</bash-input>'),
+                    self.chain('user', '<bash-stdout></bash-stdout><bash-stderr></bash-stderr>'))
+        self.assertIn('Last prompt: !true\nReply:\n(no output)', self.fv('read', 'alpha')[1])
+
+    def test_an_interrupted_turn_says_so(self):
+        self.append(self.chain('user', 'do the big thing'), self.chain('assistant', say('Starting on it.')),
+                    self.chain('user', say('[Request interrupted by user]')))
+        rc, out = self.fv('read', 'alpha')
+        self.assertIn('Last prompt: do the big thing\nThat turn was interrupted.\nPartial reply:\nStarting on it.', out)
+
+    def test_line_separators_inside_json_strings_survive(self):
+        self.append(self.chain('user', 'odd text'), self.chain('assistant', say('one two')))
+        rc, out = self.fv('read', 'alpha')
+        self.assertIn('Reply:\none two', out)
+
+    def test_redaction_catches_the_word_inside_other_text(self):
+        self.append(self.chain('user', 'show the hook'), self.chain('assistant', say(r'It matches \bcodeword\b.')))
+        rc, out = self.fv('read', 'alpha')
+        self.assertIn(r'It matches \b[blocked word]\b.', out)
+
+    def test_read_falls_back_to_the_screen_without_a_transcript(self):
+        self.tmux('send-keys', '-t', '=gamma:', 'visible line', 'Enter')
+        self.typed('gamma')
+        rc, out = self.fv('read', 'gamma')
+        self.assertIn('gamma is done', out)
+        self.assertIn('shell has no transcript fv can read, so this is the screen', out)
+        self.assertIn('visible line', out)
+        rc, out = self.fv('read', 'alpha', '--screen')
+        self.assertIn('alpha is done (1m). Screen:', out)
+
+    def test_names_resolve_loosely_for_reading(self):
+        self.assertIn('alpha is done', self.fv('read', 'ALP')[1])
+        self.assertIn('gamma is done', self.fv('read', 'gama')[1])
+        rc, out = self.fv('read', 'zzz')
+        self.assertEqual(rc, 1)
+        self.assertIn('No session called "zzz". Sessions: alpha, beta, gamma.', out)
+
+    def test_errors_are_redacted_too(self):
+        rc, out = self.fv('read', 'codeword')
+        self.assertEqual(rc, 1)
+        self.assertIn('No session called "[blocked word]"', out)
+
+    def test_an_unreadable_word_list_stops_everything(self):
+        if os.geteuid() == 0:
+            self.skipTest('root reads anything')
+        self.words.chmod(0)
+        self.addCleanup(self.words.chmod, 0o600)
+        for args in (('status',), ('read', 'alpha'), ('send', 'alpha', 'hi')):
+            rc, out = self.fv(*args)
+            self.assertEqual((rc, out), (1, 'fv cannot read its blocked-word list, so it will not run. '
+                                            'Check ~/.falken/fv-blocked-words.'))
+
+    def test_a_missing_word_list_allows_reading_but_not_sending(self):
+        self.words.unlink()
+        self.assertIn('codeword', self.fv('read', 'alpha')[1])
+        rc, out = self.fv('send', 'alpha', 'hi')
+        self.assertEqual(rc, 1)
+        self.assertIn('fv sends only when ~/.falken/fv-blocked-words exists', out)
+        self.words.write_text('﻿codeword\n')      # a BOM must not hide the first word
+        self.assertNotIn('codeword', self.fv('read', 'alpha')[1])
+
+
+class SendTests(FvCase):
+    def test_send_types_one_line_and_confirms_the_agent_started(self):
+        self.start_on_enter('alpha')
+        rc, out = self.fv('send', 'alpha', 'run the', 'tests\nplease')
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.typed('alpha'), 'run the tests please\n')
+        self.assertEqual(out, 'Sent to alpha. It is working on it now. Use fv wait alpha, then fv read alpha.')
+
+    def test_send_reads_text_from_stdin(self):
+        self.start_on_enter('alpha')
+        rc, out = self.fv('send', 'alpha', stdin="it's $HOME and `this`\n")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.typed('alpha'), "it's $HOME and `this`\n")
+
+    def test_send_reports_when_the_agent_has_not_started(self):
+        rc, out = self.fv('send', 'alpha', 'hello')
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.typed('alpha'), 'hello\n')
+        self.assertIn('Typed into alpha and pressed Enter, but it has not started yet.', out)
+
+    def test_send_never_types_into_a_plain_shell(self):
+        rc, out = self.fv('send', 'gamma', 'rm -rf /')
+        self.assertEqual(rc, 1)
+        self.assertIn('fv never types into a shell', out)
+        self.assertEqual(self.typed('gamma', wait=0.5), '')
+
+    def test_a_background_agent_in_a_shell_does_not_count(self):
+        # set -m gives the background job its own process group, as an interactive shell does.
+        self.new('eps', None, None, cmd="bash -c 'set -m; (exec -a codex sleep 60) & exec cat > \"$HOME/typed-eps\"'")
+        rc, out = self.fv('send', 'eps', 'hi')
+        self.assertEqual(rc, 1, out)
+        self.assertIn('fv never types into a shell', out)
+
+    def test_a_program_named_in_arguments_is_not_an_agent(self):
+        self.new('eps', None, None, cmd="bash -c 'exec -a \"grep codex\" cat > \"$HOME/typed-eps\"'")
+        rc, out = self.fv('send', 'eps', 'hi')
+        self.assertIn('fv never types into a shell', out)
+
+    def test_send_refuses_a_session_waiting_on_a_question(self):
+        for age in (60, 9 * 3600):                    # an old question still holds the box
+            self.set_state('alpha', 'needs', age=age)
+            rc, out = self.fv('send', 'alpha', '1')
+            self.assertEqual(rc, 1)
+            self.assertIn('waiting on a question or approval', out)
+        self.assertEqual(self.typed('alpha', wait=0.5), '')
+
+    def test_send_refuses_missing_or_unknown_state(self):
+        self.set_state('alpha', 'confused')
+        self.assertIn('a state fv does not know', self.fv('send', 'alpha', 'hi')[1])
+        (self.board / 'alpha').unlink()
+        rc, out = self.fv('send', 'alpha', 'hi')
+        self.assertEqual(rc, 1)
+        self.assertIn('no readable state for alpha', out)
+
+    def test_send_refuses_a_choice_on_screen_even_when_the_board_missed_it(self):
+        self.new('delta', 'menu', 'claude', claude='sid-delta')
+        rc, out = self.fv('send', 'delta', 'hi')
+        self.assertEqual(rc, 1, out)
+        self.assertIn('shows a choice on its screen', out)
+        # The Claude hook shows an open question as working: --queue must not type into it.
+        self.set_state('delta', 'working')
+        self.assertIn('shows a choice on its screen', self.fv('send', '--queue', 'delta', '1')[1])
+        self.assertEqual(self.typed('delta', wait=0.5), '')
+
+    def test_send_needs_the_prompt_box_on_screen(self):
+        self.new('delta', 'picker', 'claude', claude='sid-delta')
+        rc, out = self.fv('send', 'delta', 'hi')
+        self.assertEqual(rc, 1)
+        self.assertIn('shows a choice', out)                 # its "Enter to select" footer
+        self.new('eps', 'blank', 'claude', claude='sid-eps')    # an editor or blank screen: no box
+        rc, out = self.fv('send', 'eps', 'hi')
+        self.assertIn('prompt box is not on screen', out)
+
+    def test_send_refuses_a_half_typed_draft(self):
+        self.new('delta', 'draft', 'claude', claude='sid-delta')
+        rc, out = self.fv('send', 'delta', 'hi')
+        self.assertEqual(rc, 1)
+        self.assertIn('half-typed text in its prompt box', out)
+
+    def test_a_draft_on_a_later_row_or_of_only_spaces_counts(self):
+        self.new('delta', 'draft2', 'claude', claude='sid-delta')
+        self.new('eps', 'spaces', 'claude', claude='sid-eps')
+        for name in ('delta', 'eps'):
+            rc, out = self.fv('send', name, 'hi')
+            self.assertEqual(rc, 1, out)
+            self.assertIn('half-typed text in its prompt box', out)
+        self.assertEqual(self.typed('eps', wait=0.5), '')
+
+    def test_synchronized_panes_are_refused(self):
+        self.new('syn', 'claude', 'claude', claude='sid-syn')
+        self.tmux('split-window', '-d', '-t', '=syn:', 'cat > "$HOME/typed-syn2"')
+        self.tmux('set-window-option', '-t', '=syn:', 'synchronize-panes', 'on')
+        rc, out = self.fv('send', 'syn', 'hi')
+        self.assertEqual(rc, 1, out)
+        self.assertIn('synchronized panes', out)
+        self.assertEqual(self.typed('syn2', wait=0.5), '')
+
+    def test_a_reader_beside_the_agent_in_the_foreground_is_refused(self):
+        # As with `copilot | less`: the agent shares the foreground with a program that reads keys.
+        self.new('eps', None, None, cmd="bash -c 'exec -a codex sleep 60 | cat > \"$HOME/typed-eps\"'")
+        rc, out = self.fv('send', 'eps', 'hi')
+        self.assertEqual(rc, 1, out)
+        self.assertIn('fv never types into a shell', out)
+
+    def test_options_go_before_the_name_and_the_text_is_verbatim(self):
+        self.start_on_enter('alpha')
+        rc, out = self.fv('send', 'alpha', 'explain', '--queue')
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.typed('alpha'), 'explain --queue\n')
+        self.new('delta', 'claude', 'claude', claude='sid-delta', state='working')
+        self.assertIn('delta is busy', self.fv('send', 'delta', 'x', '--queue')[1])
+        self.assertIn('Unknown option --now', self.fv('send', '--now', 'delta', 'x')[1])
+        rc, out = self.fv('send', '--queue', '--', 'delta', '--literally')
+        self.assertEqual((rc, out), (0, 'Queued in delta behind the current task.'))
+        self.assertEqual(self.typed('delta'), '--literally\n')
+
+    def test_stdin_that_never_ends_is_refused_in_time(self):
+        p = subprocess.Popen([str(FV), 'send', 'alpha'], env=self.env, stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, text=True)
+        p.stdin.write('hello')
+        p.stdin.flush()
+        start = time.time()
+        try:
+            p.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+            self.fail('fv waited for stdin past its budget')
+        finally:
+            p.stdin.close()
+        out = p.stdout.read()
+        p.stdout.close()
+        self.assertLess(time.time() - start, 28)       # inside the 27 s budget, plus start-up
+        self.assertIn('never ended. Nothing was typed.', out)
+        self.assertEqual(self.typed('alpha', wait=0.5), '')
+
+    def test_only_claude_code_is_typed_into(self):
+        self.new('eps', 'blank', 'copilot')
+        for name, kind in (('beta', 'codex'), ('eps', 'copilot')):
+            rc, out = self.fv('send', name, 'hi')
+            self.assertEqual(rc, 1)
+            self.assertIn('fv types only into Claude Code for now', out)
+            self.assertIn('(%s)' % kind, out)
+        self.assertEqual(self.typed('beta', wait=0.5), '')
+
+    def test_long_stdin_is_refused_not_cut(self):
+        rc, out = self.fv('send', 'alpha', stdin='a' + ' ' * 3000 + 'b')
+        self.assertEqual(rc, 1)
+        self.assertIn('longer than fv sends', out)
+        self.assertEqual(self.typed('alpha', wait=0.5), '')
+
+    def test_a_dimmed_prompt_suggestion_is_not_a_draft(self):
+        self.new('delta', 'ghost', 'claude', claude='sid-delta')
+        self.start_on_enter('delta')
+        rc, out = self.fv('send', 'delta', 'hi')
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.typed('delta'), 'hi\n')
+
+    def test_send_refuses_shell_escapes_and_unasked_slash_commands(self):
+        rc, out = self.fv('send', 'alpha', '!rm -rf ~')
+        self.assertEqual(rc, 1)
+        self.assertIn('runs a shell command', out)
+        rc, out = self.fv('send', 'alpha', '  /clear')
+        self.assertEqual(rc, 1)
+        self.assertIn('Add --slash', out)
+        self.assertEqual(self.typed('alpha', wait=0.5), '')
+        self.start_on_enter('alpha')
+        rc, out = self.fv('send', '--slash', 'alpha', '/compact')
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.typed('alpha'), '/compact\n')
+
+    def test_send_refuses_control_and_invisible_characters(self):
+        for text in ('code\x7fword', 'hi\x1b[Z', 'a\x01b', 'zero​width'):
+            rc, out = self.fv('send', 'alpha', text)
+            self.assertEqual(rc, 1, text)
+            self.assertIn('control or invisible characters', out)
+        self.assertEqual(self.typed('alpha', wait=0.5), '')
+
+    def test_send_to_a_busy_session_needs_queue(self):
+        self.set_state('alpha', 'working')
+        rc, out = self.fv('send', 'alpha', 'later')
+        self.assertEqual(rc, 1)
+        self.assertIn('alpha is busy', out)
+        self.assertEqual(self.typed('alpha', wait=0.5), '')
+        rc, out = self.fv('send', '--queue', 'alpha', 'later')
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out, 'Queued in alpha behind the current task.')
+        self.assertEqual(self.typed('alpha'), 'later\n')
+
+    def test_send_refuses_blocked_words_in_any_form(self):
+        for text in ('ok send it CodeWord', 'ok ｃｏｄｅｗｏｒｄ'):
+            rc, out = self.fv('send', 'alpha', text)
+            self.assertEqual(rc, 1)
+            self.assertIn('contains a word fv is told never to type', out)
+        self.assertEqual(self.typed('alpha', wait=0.5), '')
+        # A blocked word inside a longer word is not a match, as in the send hook.
+        self.start_on_enter('alpha')
+        rc, out = self.fv('send', 'alpha', 'codewords are fine')
+        self.assertEqual(rc, 0, out)
+
+    def test_send_refuses_copy_mode(self):
+        self.tmux('copy-mode', '-t', '=alpha:')
+        rc, out = self.fv('send', 'alpha', 'hi')
+        self.assertEqual(rc, 1)
+        self.assertIn('copy mode', out)
+
+    def test_send_needs_the_exact_name_and_bounded_text(self):
+        for name in ('alpah', 'alp', ''):
+            rc, out = self.fv('send', name, 'hi')
+            self.assertEqual(rc, 1)
+        self.assertEqual(self.fv('send', 'alp', 'hi')[1],
+                         'No session called "alp". Sessions: alpha, beta, gamma.')
+        rc, out = self.fv('send', 'alpha', 'x' * 701)
+        self.assertIn('fv sends at most 700', out)
+        rc, out = self.fv('send', 'alpha', '  \n ')
+        self.assertIn('Nothing to send.', out)
+        self.assertEqual(self.typed('alpha', wait=0.5), '')
+
+    def test_enter_is_held_back_if_a_question_opens_while_typing(self):
+        fv = self.in_process()
+        real_sleep = time.sleep
+
+        def question_appears(secs):
+            if secs == 0.5:                                  # the pause between typing and Enter
+                self.set_state('alpha', 'needs', age=0)
+            real_sleep(secs)
+        with mock.patch.object(fv.time, 'sleep', question_appears):
+            with self.assertRaises(fv.Refuse) as e:
+                fv.cmd_send(['alpha', 'hello'])
+        self.assertIn('typed into alpha but Enter was not pressed', str(e.exception))
+        self.assertEqual(self.typed('alpha', wait=0.5), '')      # cat only sees a line after Enter
+
+    def test_a_failed_ctrl_e_stops_before_typing(self):
+        fv = self.in_process()
+        real = fv.tmux
+
+        def tmux(*args, **kw):
+            if any('C-e' in a for a in args):
+                if kw.get('check'):
+                    raise fv.Refuse('tmux said: no')
+                return None
+            return real(*args, **kw)
+        fv.tmux = tmux
+        with self.assertRaises(fv.Refuse) as e:
+            fv.cmd_send(['alpha', 'hi'])
+        self.assertIn('tmux said: no', str(e.exception))
+        self.assertNotIn('was typed', str(e.exception))
+        self.assertEqual(self.typed('alpha', wait=0.5), '')
+
+    def test_invalid_utf8_on_stdin_is_refused(self):
+        r = subprocess.run([str(FV), 'send', 'alpha'], env=self.env, input=b'caf\xe9 ok\n', capture_output=True,
+                           timeout=30)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(b'not valid UTF-8', r.stdout)
+        self.assertEqual(self.typed('alpha', wait=0.5), '')
+
+    def test_wide_characters_are_sent(self):
+        self.start_on_enter('alpha')
+        rc, out = self.fv('send', 'alpha', 'say \u754c and cafe\u0301')
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.typed('alpha'), 'say \u754c and cafe\u0301\n')
+
+    def _during_pause(self, fv, action):
+        real_sleep = time.sleep
+        done = []
+
+        def act_then_sleep(secs):
+            if not done:
+                done.append(1)
+                action()
+            real_sleep(secs)
+        return mock.patch.object(fv.time, 'sleep', act_then_sleep), done
+
+    def test_a_session_renamed_mid_send_gets_nothing(self):
+        fv = self.in_process()
+        patch, done = self._during_pause(fv, lambda: self.tmux('rename-session', '-t', '=alpha', 'archive'))
+        with patch, self.assertRaises(fv.Refuse):
+            fv.cmd_send(['alpha', 'secret plan'])
+        self.assertTrue(done)
+        self.assertEqual(self.typed('alpha', wait=0.5), '')
+        self.assertNotIn('secret', self.tmux('capture-pane', '-p', '-t', '=archive:'))   # not even a draft
+
+    def test_a_question_opening_mid_send_stops_typing(self):
+        fv = self.in_process()
+        patch, done = self._during_pause(fv, lambda: self.set_state('alpha', 'needs', age=0))
+        with patch, self.assertRaises(fv.Refuse) as e:
+            fv.cmd_send(['alpha', 'secret plan'])
+        self.assertIn('waiting on a question', str(e.exception))
+        self.assertNotIn('was typed', str(e.exception))
+        self.assertNotIn('secret', self.tmux('capture-pane', '-p', '-t', '=alpha:'))
+
+    def test_text_ending_in_a_semicolon_arrives_whole(self):
+        self.start_on_enter('alpha')
+        rc, out = self.fv('send', 'alpha', 'run it; then stop;')
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.typed('alpha'), 'run it; then stop;\n')
+
+    def test_odd_session_names_are_never_typed_into(self):
+        self.new('a b', 'claude', 'claude', claude='sid-ab')
+        rc, out = self.fv('send', 'a b', 'hi')
+        self.assertEqual(rc, 1)
+        self.assertIn('sessions named with letters, digits', out)
+        self.assertEqual(self.typed('a b', wait=0.5), '')
+
+    def test_a_pane_swapped_mid_send_gets_nothing(self):
+        fv = self.in_process()
+        real_sleep = time.sleep
+        swapped = []
+
+        def swap_then_sleep(secs):
+            if not swapped:
+                swapped.append(1)
+                self.tmux('swap-pane', '-s', '=alpha:', '-t', '=gamma:')
+            real_sleep(secs)
+        with mock.patch.object(fv.time, 'sleep', swap_then_sleep):
+            with self.assertRaises(fv.Refuse) as e:
+                fv.cmd_send(['alpha', 'secret plan'])
+        self.assertTrue(swapped)
+        self.assertNotIn('was typed', str(e.exception))      # stopped before any text went in
+        self.assertEqual(self.typed('alpha', wait=0.5), '')
+        self.assertEqual(self.typed('gamma', wait=0.5), '')
+
+    def test_wrapped_session_can_be_re_engaged(self):
+        self.set_state('alpha', 'wrapped')
+        self.start_on_enter('alpha')
+        rc, out = self.fv('send', 'alpha', 'pick this back up')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('Sent to alpha', out)
+
+
+class WaitSwitchTests(FvCase):
+    def test_wait_returns_when_the_session_finishes(self):
+        self.set_state('alpha', 'working')
+        self.later(1.0, lambda: self.set_state('alpha', 'done', age=0))
+        start = time.time()
+        rc, out = self.fv('wait', 'alpha', '10')
+        self.assertLess(time.time() - start, 6)
+        self.assertEqual(out, 'alpha is done. Read the result with fv read alpha.')
+
+    def test_wait_times_out_and_is_capped(self):
+        self.set_state('alpha', 'working')
+        rc, out = self.fv('wait', 'alpha', '1')
+        self.assertEqual(out, 'alpha is still working after 1 more seconds. Wait again or check later.')
+        fv = load_fv()
+        self.assertEqual(fv.WAIT_MAX, 25)
+        self.assertLess(fv.WAIT_MAX, fv.BUDGET)
+
+    def test_switch_without_a_phone_connection_says_so(self):
+        rc, out = self.fv('switch', 'beta')
+        self.assertEqual(rc, 1)
+        self.assertIn('No phone connection to switch', out)
+
+    def test_switch_moves_the_remote_client(self):
+        if not shutil.which('script'):
+            self.skipTest('script(1) not available')
+        p = subprocess.Popen(['script', '-q', '/dev/null', 'tmux', '-f', '/dev/null', 'attach', '-t', '=alpha'],
+                             env=self.env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+        self.addCleanup(p.kill)
+        for _ in range(50):
+            if self.tmux('list-clients', '-F', '#{client_name}').strip():
+                break
+            time.sleep(0.1)
+        else:
+            self.skipTest('could not attach a test client')
+        fv = self.in_process()
+        fv.remote = lambda pid, table: False                                  # a local client is not the phone
+        with self.assertRaises(fv.Refuse):
+            fv.cmd_switch(['beta'])
+        fv.remote = lambda pid, table: True                                   # one that came over SSH is
+        self.assertEqual(fv.cmd_switch(['beta']), 'Switched your screen to beta.')
+        self.assertEqual(self.tmux('list-clients', '-F', '#{client_session}').strip(), 'beta')
+        self.assertEqual(fv.cmd_switch(['beta']), 'Your screen already shows beta.')
+
+
+class UnitTests(unittest.TestCase):
+    def setUp(self):
+        self.fv = load_fv()
+
+    def test_remote_walks_up_to_sshd_or_mosh(self):
+        table = {50: (40, 'tmux attach'), 40: (30, '-zsh'), 30: (1, 'sshd-session: user@ttys016'),
+                 60: (55, 'tmux'), 55: (1, '/Applications/Terminal.app/Contents/MacOS/Terminal'),
+                 70: (65, 'tmux a'), 65: (1, 'mosh-server new -s')}
+        self.assertTrue(self.fv.remote(50, table))
+        self.assertFalse(self.fv.remote(60, table))
+        self.assertTrue(self.fv.remote(70, table))
+        self.assertFalse(self.fv.remote(12345, table))
+
+    def test_foreground_and_program(self):
+        table = {10: (1, '-zsh', 10, 20, 'ttys001'), 20: (10, 'claude --resume x', 20, 20, 'ttys001'),
+                 30: (10, 'codex exec', 30, 20, 'ttys001'), 40: (1, 'vim', 40, 40, 'ttys002')}
+        self.assertEqual(self.fv.foreground('ttys001', table), [20])
+        self.assertEqual(self.fv.program('/opt/homebrew/bin/codex --yolo'), 'codex')
+        self.assertEqual(self.fv.program('node /usr/local/lib/node_modules/.bin/copilot'), 'copilot')
+        self.assertEqual(self.fv.program('grep codex'), 'grep')
+
+    def test_screen_problem(self):
+        sp = self.fv.screen_problem
+        top = '\x1b[2m\u2500\u2500\u2500 mode \u2500\x1b[0m'
+        bottom = '\x1b[2m' + '\u2500' * 10 + '\x1b[0m'
+
+        def box(*inside):
+            return [top] + list(inside) + [bottom, '  footer']
+        self.assertIsNone(sp(box('\u276f\xa0'), 'claude'))
+        self.assertIsNone(sp(box('\u276f\xa0\x1b[2mcheck the build\x1b[0m'), 'claude'))      # a suggestion
+        self.assertIsNone(sp(box('\u276f \x1b[38;5;2m\x1b[0m'), 'claude'))
+        self.assertIn('half-typed', sp(box('\u276f\xa0draft'), 'claude'))
+        self.assertIn('half-typed', sp(box('\u276f\xa0', '  more draft'), 'claude'))
+        self.assertIn('half-typed', sp(box('\u276f \x1b[38;5;2mgreen'), 'claude'))
+        self.assertIsNone(sp(box('\u276f\xa01. fix the', '  tests'), 'claude', typed='1. fix the tests'))
+        self.assertIn('exactly the text', sp(box('\u276f\xa0[Pasted text #1 +12 lines]'), 'claude', typed='x' * 900))
+        self.assertIn('exactly the text', sp(box('\u276f\xa0old and new'), 'claude', typed='new'))
+        self.assertIn('exactly the text', sp(box('\u276f\xa0now here'), 'claude', typed='nowhere'))
+        self.assertIsNone(sp(box('\u276f\xa0a long wor', '  d wraps'), 'claude', typed='a long word wraps'))
+        self.assertIsNone(sp(box('\u276f\xa0a long word', '  wraps'), 'claude', typed='a long word wraps'))
+        # A draft row that starts with ─ is not the closing border.
+        self.assertIn('half-typed', sp(box('\u276f\xa0', '\u2500 old draft'), 'claude'))
+        self.assertIn('exactly the text', sp(box('\u276f\xa0hello', '\u2500 old draft'), 'claude', typed='hello'))
+        # A newline the user left in an empty box: blank rows are never dropped.
+        self.assertIn('half-typed', sp(box('\u276f\xa0', ''), 'claude'))
+        self.assertIn('exactly the text', sp(box('\u276f\xa0', '  hello'), 'claude', typed='hello'))
+        # Rows meet only at a soft wrap: a short row followed by a word that would fit is a line break.
+        wide = ['\u2500' * 40, '\u276f\xa0hello', '  world', '\u2500' * 40]
+        self.assertIn('exactly the text', sp(wide, 'claude', typed='hello world'))
+        self.assertIn('exactly the text', sp(['\u203a hello', '  world'], 'codex', typed='hello world', width=40))
+        self.assertIsNone(sp(['\u203a ' + 'w' * 30, '  more'], 'codex', typed='w' * 30 + ' more', width=40))
+        # A dimmed dialog hint under Codex's prompt line still counts.
+        self.assertIn('choice', sp(['\u203a ', '\x1b[2m  Enter to select\x1b[0m'], 'codex'))
+        self.assertIn('exactly the text', sp(['\u203a hi', '', 'more'], 'codex', typed='hi more'))
+        self.assertIn('choice', sp(['Do you want to proceed?', '\u276f 1. Yes', '  2. No'], 'claude'))
+        self.assertIn('choice', sp(['Pick one', '  Enter to select'], 'claude'))
+        self.assertIn('not on screen', sp(['some editor'], 'claude'))
+        self.assertIn('could not read', sp(None, 'copilot'))
+        self.assertIsNone(sp(['\u203a \x1b[2mAsk Codex to do anything\x1b[0m', '', '\x1b[2m  model\x1b[0m'], 'codex'))
+        self.assertIn('half-typed', sp(['\u203a old draft', '', '  model'], 'codex'))
+        self.assertIn('half-typed', sp(['\u203a \x1b[2mAsk\x1b[0m', '', 'more draft', '', '\x1b[2m  model\x1b[0m'], 'codex'))
+        self.assertIn('exactly the text', sp(['\u203a hi', '', 'more draft'], 'codex', typed='hi'))
+        self.assertIn('choice', sp(['Run it?', '\u203a 1. Yes, proceed', '  2. No'], 'codex'))
+        self.assertIsNone(sp(['anything'], 'copilot'))
+
+    def test_wide_text_wraps_by_cells(self):
+        # A 20-column box: seven wide characters fill a row, so the next ones wrapped.
+        box = ['\u2500' * 20, '\u276f\xa0' + '\u754c' * 7, '  ' + '\u754c' * 4, '\u2500' * 20]
+        self.assertIsNone(self.fv.screen_problem(box, 'claude', typed='\u754c' * 11))
+
+    def test_cells_and_cursor(self):
+        self.assertEqual(self.fv.cells('ab\u754ce\u0301'), 5)
+        box = ['\u2500' * 20, '\u276f\xa0hi \u754c', '\u2500' * 20]
+        cp = self.fv.cursor_problem
+        self.assertIsNone(cp(box, (7, 1), 'hi \u754c'))
+        self.assertIn('exactly the text', cp(box, (8, 1), 'hi \u754c'))
+        self.assertIn('half-typed', cp(['\u2500' * 20, '\u276f\xa0', '\u2500' * 20], (4, 1), None))
+        self.assertIsNone(cp(['\u2500' * 20, '\u276f\xa0', '\u2500' * 20], (2, 1), None))
+        self.assertIn('not on screen', cp(box, None, 'hi'))
+
+    def test_editable_drops_dim_text_and_escapes(self):
+        self.assertEqual(self.fv.editable('\x1b[39m\u276f\xa0\x1b[2mghost\x1b[0mreal\x1b]8;;u\x1b\\x'), '\u276f\xa0realx')
+        self.assertEqual(self.fv.plain('a\x1b]8;;u\x1b\\b\x1b[1mc  '), 'abc')
+
+    def test_records_split_on_newlines_only_and_twins_are_marked(self):
+        rec = '%s\t%%%d\t%d\t1\t1\t0\t/dev/ttys00%d\t0\t80\t$1'
+        out = '\n'.join([rec % ('work', 1, 11, 1), rec % ('zeta\u2028work', 2, 12, 2), rec % ('dup', 3, 13, 3),
+                         rec % ('dup', 4, 14, 4)]) + '\n'
+        self.fv.tmux = lambda *a, **k: out
+        ps = self.fv.panes()
+        self.assertEqual(ps['work']['pane'], '%1')
+        self.assertEqual(ps['zeta\u2028work']['pane'], '%2')
+        self.assertTrue(ps['dup']['twin'])
+        self.assertFalse(ps['work']['twin'])
+
+    def test_resolve_rules(self):
+        names = ['falken', 'falken-dev', 'docs', 'general']
+        r = self.fv.resolve
+        self.assertEqual(r('falken', names, True), 'falken')
+        self.assertEqual(r('work ', ['work', 'work '], True), 'work ')     # spelling kept for writes
+        with self.assertRaises(self.fv.Refuse):
+            r(' falken', names, True)
+        self.assertEqual(r('DOCS', names, True), 'docs')
+        self.assertEqual(r('gen', names, False), 'general')
+        for loose in ('gen', 'falk', 'dosc', '', '  '):
+            with self.assertRaises(self.fv.Refuse):
+                r(loose, names, True)        # writes take the exact name only
+        with self.assertRaises(self.fv.Refuse):
+            r('falk', names, False)          # two prefixes match
+        self.assertEqual(r('dosc', names, False), 'docs')
+
+    def test_last_turn_widens_the_window_until_it_finds_the_prompt(self):
+        c = Chain()
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / 't.jsonl'
+            filler = [c('assistant', [{'type': 'tool_use', 'name': 'x', 'input': {'pad': 'p' * 5000}}])
+                      for _ in range(40)]
+            p.write_text('\n'.join([c('user', 'earlier'), c('assistant', say('earlier reply'))]
+                                   + [c('user', 'the real prompt')] + filler
+                                   + [c('assistant', say('the reply'))]) + '\n')
+            self.fv.TAIL_STEPS = (4096, 1 << 20)
+            title, prompt, reply, fresh, whole, previous, interrupted = self.fv.last_turn(str(p))
+            self.assertEqual((prompt, reply, fresh, previous, interrupted),
+                             ('the real prompt', 'the reply', True, 'earlier reply', False))
+            # When even the widest window cuts the chain, what it did find is kept.
+            self.fv.TAIL_STEPS = (4096,)
+            turn = self.fv.last_turn(str(p))
+            self.assertEqual((turn[1], turn[3], turn[5]), (None, False, 'the reply'))
+
+    def test_a_parent_cycle_does_not_hang(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / 't.jsonl'
+            p.write_text(json.dumps({'type': 'assistant', 'uuid': 'a', 'parentUuid': 'b', 'message': {'content': say('x')}})
+                         + '\n' + json.dumps({'type': 'assistant', 'uuid': 'b', 'parentUuid': 'a',
+                                               'message': {'content': say('y')}}) + '\n')
+            self.assertEqual(self.fv.last_turn(str(p))[1], None)
+
+    def test_word_matching(self):
+        self.assertEqual(self.fv.redact('Codeword, codewords', ['codeword']), '[blocked word], [blocked word]s')
+        self.assertEqual(self.fv.redact('say blocked', ['blocked']), 'say [###]')     # never leaks via the marker
+        self.assertEqual(self.fv.redact('a [ b', ['[']), '[###]')
+        self.assertTrue(self.fv.has_blocked('say CODEWORD.', ['codeword']))
+        self.assertFalse(self.fv.has_blocked('codewords', ['codeword']))
+        self.assertTrue(self.fv.has_blocked('ok ｃｏｄｅｗｏｒｄ', ['codeword']))
+        self.assertTrue(self.fv.has_blocked('ok code​word', ['codeword']))
+        self.assertTrue(self.fv.has_blocked('x\u200bcodeword', ['codeword']))   # what the hook's \\b sees
+
+
+if __name__ == '__main__':
+    unittest.main()
