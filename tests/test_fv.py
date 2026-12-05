@@ -383,6 +383,14 @@ class StatusReadTests(FvCase):
         self.set_state('alpha', 'working', age=10)
         self.assertIn('alpha - working', self.fv('status')[1])
 
+    def test_a_prompt_quoting_the_marker_is_a_prompt(self):
+        self.append(self.chain('user', '[Request interrupted by user] shows in my logs. Why?'),
+                    self.chain('assistant', say('It means Esc was pressed.')))
+        out = self.fv('read', 'alpha')[1]
+        self.assertIn('Last prompt: [Request interrupted by user] shows in my logs. Why?', out)
+        self.assertIn('It means Esc was pressed.', out)
+        self.assertNotIn('interrupted.', out)
+
     def test_only_the_newest_exact_interrupt_marker_means_stopped(self):
         from datetime import datetime, timezone
         fv = self.in_process()
@@ -876,13 +884,21 @@ class SendTests(FvCase):
 
     def test_typing_from_an_attached_client_holds_enter(self):
         fv = self.in_process()
-        clocks = iter([100, 250])
+        clocks = iter([100, 100, 250])           # before any key, after Ctrl-E, before Enter
         with mock.patch.object(fv, 'typing_clock', lambda p: next(clocks)):
             with self.assertRaises(fv.Refuse) as e:
                 fv.cmd_send(['alpha', 'hello'])
         self.assertIn('someone typed in alpha', str(e.exception))
         self.assertIn('Enter was not pressed', str(e.exception))
         self.assertEqual(self.typed('alpha', wait=0.5), '')
+        # Someone typing right now gets no keys at all, not even Ctrl-E.
+        sent = []
+        with mock.patch.object(fv, 'typing_clock', lambda p: time.time()), \
+                mock.patch.object(fv, 'keys', lambda *a, **k: sent.append(a)):
+            with self.assertRaises(fv.Refuse) as e:
+                fv.cmd_send(['alpha', 'hello'])
+        self.assertIn('someone is typing in alpha', str(e.exception))
+        self.assertEqual(sent, [])
 
     def test_text_ending_in_a_semicolon_arrives_whole(self):
         self.start_on_enter('alpha')
@@ -953,6 +969,18 @@ class SendTests(FvCase):
         self.assertEqual(self.typed('delta'), 'ESC\n')
         self.assertIn('delta', self.tmux('list-sessions', '-F', '#{session_name}'))
 
+    def test_an_old_interrupt_marker_does_not_confirm_a_new_stop(self):
+        from datetime import datetime, timezone
+        # The screen shows a turn running, so the old marker is not this turn; the fake writes no
+        # new one (no transcript for busyback's name), so the stop stays unconfirmed.
+        old = json.dumps({'type': 'user', 'timestamp': datetime.fromtimestamp(time.time() - 20, timezone.utc).isoformat(),
+                          'message': {'role': 'user', 'content': '[Request interrupted by user]'}})
+        (self.home / '.claude/projects/-proj/sid-older.jsonl').write_text(old + '\n')
+        self.new('old', 'busyback', 'claude', claude='sid-older', state='working')
+        rc, out = self.fv('stop', 'old')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('transcript does not confirm', out)
+
     def test_stop_without_a_transcript_record_says_it_is_unconfirmed(self):
         # Stopped before replying: Claude Code records nothing and puts the prompt back in the box.
         self.new('delta', 'busyback', 'claude', state='working')
@@ -990,6 +1018,15 @@ class SendTests(FvCase):
         rc, out = self.fv('send', 'delta', 'hello')
         self.assertEqual(rc, 0, out)
         self.assertEqual(self.typed('delta'), 'hello\n')
+
+    def test_clear_removes_spaces_the_cursor_sits_before(self):
+        self.new('sp', 'spaces', 'claude')
+        rc, out = self.fv('clear', 'sp')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('Cleared blank space', out)
+        self.start_on_enter('sp')
+        rc, out = self.fv('send', 'sp', 'hi')
+        self.assertEqual(rc, 0, out)
 
     def test_clear_empties_a_long_scrolled_draft(self):
         self.new('long', 'scroll', 'claude')

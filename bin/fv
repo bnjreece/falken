@@ -247,7 +247,7 @@ def interrupted_at(path, since):
             return None
         if rec.get('isSidechain') or 'timestamp' not in rec:
             continue
-        if not (rec.get('type') == 'user' and not rec.get('isMeta') and _text(rec) in INTERRUPTED):
+        if not (_interrupt(rec) and not rec.get('isMeta')):
             return None
         try:
             when = datetime.fromisoformat(str(rec.get('timestamp')).replace('Z', '+00:00')).timestamp()
@@ -520,7 +520,7 @@ def _prompt(rec):
     if not text and isinstance(content, list) and any(isinstance(b, dict) and b.get('type') == 'image'
                                                       for b in content):
         return '[image]'
-    if not text or text.startswith('[Request interrupted'):
+    if not text or text in INTERRUPTED:
         return None
     if text.startswith('<task-notification'):
         return '(a background task finished)'
@@ -550,7 +550,7 @@ def _bash_output(rec):
 
 def _interrupt(rec):
     return (rec.get('type') == 'user' and not rec.get('isSidechain')
-            and _text(rec).startswith('[Request interrupted'))
+            and _text(rec) in INTERRUPTED)
 
 
 def last_turn(path):
@@ -754,9 +754,13 @@ def whole_draft(p, total):
     for _ in range(total + 1):
         if left() < 5:                       # leave time for the checks before Enter
             return None
-        rows, where = snapshot(p['pane'])
-        flat = [plain(r) for r in rows] if rows else []
-        view = box_window(flat)
+        for _ in range(8):                   # give a slow repaint a moment to show the cursor's move
+            rows, where = snapshot(p['pane'])
+            flat = [plain(r) for r in rows] if rows else []
+            view = box_window(flat)
+            if view and where is not None and where[1] in view[1] and where[1] - view[1][0] + view[0] == cur:
+                break
+            time.sleep(0.1)
         if not view or where is None:
             return None
         above, idxs, below = view
@@ -1094,6 +1098,7 @@ def _owned(name, kind_needed=None, pane=None):
         raise Refuse('Not sent: %s has synchronized panes, so the keys would reach other panes too.' % name)
     table = ps_table()
     kind, p['transcript'], apid = agent_pid(p, table)
+    p['apid'] = apid
     if kind == 'shell':
         raise Refuse('Not sent: no coding agent owns %s right now, and fv never types into a shell.' % name)
     if kind != 'claude':
@@ -1188,15 +1193,18 @@ def cmd_send(args):
                 if left() < 12:
                     raise Refuse('Not sent: another fv send is still running. Try again in a moment.')
                 time.sleep(0.25)
+        # A person typing there right now gets no keys at all, not even ready()'s Ctrl-E.
+        clock = typing_clock(panes().get(name) or {'pane': ''})
+        if clock is None or time.time() - clock < 2:
+            raise Refuse('Not sent: someone is typing in %s right now (or tmux could not say). Nothing was '
+                         'typed; try again in a moment.' % name)
         p, kind, st = ready(name, queue=queue)
         # Queued or not is read off the empty box before typing: Claude Code hides "esc to
         # interrupt" while text sits in its box.
         running = st == 'working' and turn_running(p['rows']) is None
-        clock = typing_clock(p)
         # Whole seconds: only a clock at least 2 s old is sure to move at the next keypress.
-        if clock is None or time.time() - clock < 2:
-            raise Refuse('Not sent: someone is typing in %s right now (or tmux could not say). Nothing was '
-                         'typed; try again in a moment.' % name)
+        if typing_clock(p) != clock:
+            raise Refuse('Not sent: someone typed in %s just now. Nothing was typed; try again.' % name)
         if left() < 6:
             raise Refuse('Not sent: fv ran short of time before typing. Nothing was typed; try again.')
         before = os.path.getmtime(os.path.join(BOARD, name))
@@ -1302,6 +1310,7 @@ def cmd_stop(args):
         why = turn_running(viewport(p['pane']))
         if why:
             raise Refuse('Not stopped: in %s, %s. Look with fv read %s --screen.' % (name, why, name))
+        esc_at = time.time()
         keys(p, 'Escape')
     while left() > 1 and time.monotonic() - START < 10:
         time.sleep(0.5)
@@ -1312,7 +1321,7 @@ def cmd_stop(args):
         idxs = composer(flat, 'claude') or []
         rest = '\n'.join(r for i, r in enumerate(flat) if not idxs or i != idxs[0])
         if idxs and not (MENU.search(rest) or DIALOG.search(rest)) and turn_running(rows):
-            if interrupted_at(p['transcript'], since) is not None:
+            if interrupted_at(p['transcript'], esc_at - 0.05) is not None:   # written after this Esc
                 return 'Stopped the current turn in %s. The session is still open.' % name
             # Typing in its box also hides "esc to interrupt", and Claude Code records nothing when
             # it stops before replying, so the screen alone does not prove the stop.
@@ -1353,11 +1362,32 @@ def cmd_clear(args):
         clock = typing_clock(p)
         if clock is None or time.time() - clock < 2:
             raise Refuse('Not cleared: someone is typing in %s right now (or tmux could not say).' % name)
-        said, cut = None, False
+        said, cut, last, edited = None, False, None, False
+        keys(p, 'C-e')                       # end of line first, so spaces after the cursor count
         for _ in range(80):
             if left() < 3:
                 break
-            rows, where = snapshot(p['pane'])
+            # Before every key: still the same real Claude Code, in the same pane, not asking anything.
+            try:
+                now_p, _ = _owned(name, pane=p['pane'])
+            except Refuse as e:
+                raise Refuse(str(e).replace('Not sent:', 'Not cleared:', 1))
+            if now_p.get('apid') != p.get('apid'):
+                raise Refuse('Not cleared: the program in %s changed.' % name)
+            if board_raw(name)[0] == 'needs':
+                raise Refuse('Not cleared: %s started waiting on a question. Look with fv read %s --screen.'
+                             % (name, name))
+            # A key fv just pressed must show on screen before the next one: a slow repaint must never
+            # turn two Downs into one past the last row.
+            for _ in range(10):
+                rows, where = snapshot(p['pane'])
+                state = (tuple(rows or ()), where)
+                if last is None or state != last:
+                    break
+                time.sleep(0.1)
+            else:
+                raise Refuse('Not cleared: %s did not show fv\'s last key, so fv stopped. Look with fv read %s '
+                             '--screen.' % (name, name))
             flat = [plain(r) for r in rows] if rows else []
             view = box_window(flat)
             if not view or where is None:
@@ -1374,17 +1404,19 @@ def cmd_clear(args):
             if said is None:
                 said, cut = text, bool(above or below)
             if not text and not above and not below and len(idxs) == 1 and where == (2, idxs[0]):
-                if not said:
-                    return 'There is no draft in %s. fv send can type there.' % name
-                return ('Cleared the draft in %s. It said: "%s"%s. Pressing Ctrl-Y in that session brings it back.'
-                        % (name, clip(said, 300, 'fv read %s --screen' % name),
-                           ' (only part of a long draft was on screen)' if cut else ''))
+                if said:
+                    return ('Cleared the draft in %s. It said: "%s"%s. Pressing Ctrl-Y in that session brings it '
+                            'back.' % (name, clip(said, 300, 'fv read %s --screen' % name),
+                                       ' (only part of a long draft was on screen)' if cut else ''))
+                return ('Cleared blank space from the prompt box in %s. fv send can type there.' % name if edited
+                        else 'There is no draft in %s. fv send can type there.' % name)
+            last, edited = state, True
             if where[1] != idxs[-1] or below:
                 keys(p, 'Down')
             else:
                 keys(p, 'C-e', 'C-u')
-            time.sleep(0.15)
-    return 'fv could not clear all of the draft in %s. Check with fv read %s --screen.' % (name, name)
+    raise Refuse('Not cleared: fv could not clear all of the draft in %s in time. Check with fv read %s --screen.'
+                 % (name, name))
 
 
 def cmd_wait(args):
