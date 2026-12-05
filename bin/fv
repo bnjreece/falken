@@ -1238,6 +1238,7 @@ def cmd_send(args):
                     raise Refuse('Not sent: another fv send is still running. Try again in a moment.')
                 time.sleep(0.25)
         # A person typing there right now gets no keys at all, not even ready()'s Ctrl-E.
+        began = time.time()
         clock = typing_clock(panes().get(name) or {'pane': ''})
         if clock is None or time.time() - clock < 2:
             raise Refuse('Not sent: someone is typing in %s right now (or tmux could not say). Nothing was '
@@ -1288,6 +1289,8 @@ def cmd_send(args):
             raise Refuse('%s The text was typed into %s but Enter was not pressed; check its screen.' % (e, name))
         # The board can say working after a turn ended without a hook (an Esc interrupt): only a
         # turn shown running before typing, and still working now, means the text waits in line.
+        if running and st == 'stopped' and interrupted_at(p2['transcript'], began) is None:
+            st = 'working'                   # only the old interrupt the screen already overruled
         running = running and st == 'working'
         keys(p, 'Enter')
     if running:
@@ -1508,6 +1511,9 @@ def cmd_wait(args):
     name = resolve(' '.join(args), list(ps), strict=False)
     _, path, apid = agent_pid(ps[name], ps_table())
     pane = ps[name]['pane']
+    if apid is None:                         # nothing to tie a status to; the board may be stale
+        return ('UNSURE: fv sees no coding agent running in %s, so it cannot tell how the task went. Look '
+                'with fv read %s --screen.' % (name, name))
     secs = max(0, min(secs, int(left() - 5)))   # keep time to fetch the reply
     end = time.monotonic() + secs
     st, _ = live_state(name, path, pane)

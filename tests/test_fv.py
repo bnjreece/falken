@@ -424,6 +424,10 @@ class StatusReadTests(FvCase):
         rc, out = self.fv('send', 'delta', 'more')
         self.assertIn('delta is busy', out)
         self.assertEqual(self.typed('delta', wait=0.3), '')
+        # --queue: typing hides the running footer, but the old marker must not turn it into "stopped".
+        rc, out = self.fv('send', '--queue', 'delta', 'more')
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(out.startswith('QUEUED:'), out)
 
     def test_stale_needs_reads_as_idle(self):
         self.set_state('gamma', 'needs', age=9 * 3600)
@@ -1174,6 +1178,11 @@ class WaitSwitchTests(FvCase):
                 mock.patch.object(fv, 'live_state', lambda *a, **k: ('done', 1)):
             out = fv.cmd_wait(['alpha'])
         self.assertTrue(out.startswith('DONE: alpha is done'), out)
+        # No agent at all (Claude exited, board left at working): UNSURE, never RUNNING.
+        with mock.patch.object(fv, 'agent_pid', lambda *a: ('shell', None, None)), \
+                mock.patch.object(fv, 'live_state', lambda *a, **k: ('working', 1)):
+            out = fv.cmd_wait(['alpha', '0'])
+        self.assertTrue(out.startswith('UNSURE: fv sees no coding agent'), out)
         # Out of time to check identity: UNSURE, never RUNNING.
         with mock.patch.object(fv, 'left', lambda: 2.0), \
                 mock.patch.object(fv, 'live_state', lambda *a, **k: ('working', 1)):
