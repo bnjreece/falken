@@ -1348,7 +1348,7 @@ def footer_running(rows):
         return False
     flat = [plain(r) for r in rows]
     idxs = composer(flat, 'claude') or []
-    return bool(idxs) and any(STOPPABLE.search(r) for r in flat[idxs[-1] + 1:idxs[-1] + 4])
+    return bool(idxs) and any(STOPPABLE.search(r) for r in flat[idxs[-1] + 2:idxs[-1] + 5])   # under the border
 
 
 def cmd_stop(args):

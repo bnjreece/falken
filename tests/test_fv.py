@@ -454,6 +454,9 @@ class StatusReadTests(FvCase):
         self.assertTrue(fv.footer_running(rows))
         self.assertIsNotNone(fv.turn_running(rows))          # keys stay strict
         self.assertFalse(fv.footer_running(rows[:-1] + ['  ? for shortcuts']))
+        base = rows[:-1]
+        self.assertTrue(fv.footer_running(base + ['  a', '  b', '  esc to interrupt']))       # third row
+        self.assertFalse(fv.footer_running(base + ['  a', '  b', '  c', '  esc to interrupt']))  # fourth
 
     def test_stale_needs_reads_as_idle(self):
         self.set_state('gamma', 'needs', age=9 * 3600)
