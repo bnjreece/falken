@@ -61,9 +61,12 @@ MENU = re.compile(r'^\s*[\u276f\u203a>]\s*\d+\.\s', re.M)
 # Claude Code dialogs that fire no hook (the same text claude-state-hook looks for).
 DIALOG = re.compile(r'Enter to select|Do you want to proceed', re.I)
 RULE = '\u2500'                 # ─, the line around Claude Code's prompt box
+# A draft taller than Claude Code's box scrolls inside it; the top border then counts the rows above.
+SCROLLED = re.compile(r'^\s*\u2500+ \u2191 (\d+) more \u2500')
 SGR = re.compile(r'\x1b\[[0-9;]*m')
 ESCAPE = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b.')
 DRAFT = 'there is half-typed text in its prompt box'
+STOPPABLE = re.compile(r'esc to int', re.I)   # "esc to interrupt", cut short in a narrow pane
 # User records Claude Code writes itself. They are not prompts, though some start a turn.
 SYNTHETIC = re.compile(r'^<(task-notification|command-name|command-message|command-args|system-reminder|'
                        r'local-command-[\w-]+|bash-input|bash-stdout|bash-stderr|user-prompt-submit-hook)\b')
@@ -583,10 +586,12 @@ def plain(row):
 
 def composer(rows, kind):
     """Row indexes of the agent's input box, or None. Claude Code: from the ❯ line right under a ─
-    rule down to the closing rule. Codex: the last › line that is not a numbered choice, down to
+    rule down to the closing rule; when a long draft has scrolled the ❯ line out of the box, from
+    the first row under a "─── ↑ N more ───" border. Codex: the last › line that is not a numbered choice, down to
     the bottom of the screen. Copilot: not known, so None."""
     for i in range(len(rows) - 1, -1, -1):
-        if kind == 'claude' and i and rows[i].startswith('\u276f') and rows[i - 1].lstrip().startswith(RULE):
+        if kind == 'claude' and i and rows[i - 1].lstrip().startswith(RULE) and (
+                rows[i].startswith('\u276f') or (SCROLLED.match(rows[i - 1]) and rows[i].startswith('  '))):
             # The closing border is as wide as the opening one and made only of ─; a draft row
             # that merely starts with ─ is not it.
             width = len(rows[i - 1].rstrip())
@@ -648,14 +653,38 @@ def box_rows(rows, idxs, kind):
     return out
 
 
+def hidden_above(rows, idxs):
+    """How many rows of a Claude draft have scrolled out of the top of its box (0 when none)."""
+    if not idxs or not idxs[0]:
+        return 0
+    m = SCROLLED.match(plain(rows[idxs[0] - 1]))
+    return int(m.group(1)) if m else 0
+
+
+def wrapped_rows(text, room):
+    """Rows TEXT takes when wrapped at word breaks into rows of at most ROOM columns."""
+    rows, used = 0, None
+    for word in text.split(' '):
+        if used is not None and used + 1 + cells(word) <= room:
+            used += 1 + cells(word)
+        else:
+            rows, used = rows + 1, cells(word)
+    return rows
+
+
 def box_text(rows, idxs, kind):
     return ' '.join(box_rows(rows, idxs, kind)).strip()
 
 
-def same_text(box, typed, width):
+def same_text(box, typed, width, hidden=0):
     """True when the box rows are exactly TYPED. Rows may only meet at a soft wrap: the row
     before was too full for the next word (the space at a wrap point may vanish). A blank
-    row, a short row, or a "[Pasted text #N]" placeholder never matches."""
+    row, a short row, or a "[Pasted text #N]" placeholder never matches.
+
+    When HIDDEN rows have scrolled out of the top of the box, the rows on screen must be exactly
+    the end of TYPED, and the rest of TYPED must fill about HIDDEN rows. Claude Code's wrapping is
+    not plain greedy, so the count may be off by the difference between rows of width - 7 and
+    width - 3 columns, but not more. The box was proven empty before typing."""
     if not box or any(not r for r in box):
         return False
     for prev, nxt in zip(box, box[1:]):
@@ -663,7 +692,13 @@ def same_text(box, typed, width):
         if 2 + cells(prev) + 1 + cells(first) <= width - 4:
             return False                     # that next word would have fit: a real line break
     pattern = r'\ ?'.join(re.escape(r) for r in box)
-    return re.fullmatch(pattern, typed) is not None
+    if not hidden:
+        return re.fullmatch(pattern, typed) is not None
+    m = re.fullmatch(r'(.*?)\ ?' + pattern, typed, re.S)
+    if not m or not m.group(1).strip():
+        return False
+    rest = m.group(1).strip()
+    return wrapped_rows(rest, width - 3) <= hidden <= wrapped_rows(rest, width - 7)
 
 
 def keys(p, *what, literal=None):
@@ -750,9 +785,10 @@ def screen_problem(rows, kind, typed=None, width=None):
     if idxs:
         if kind == 'claude':
             width = len(flat[idxs[0] - 1].rstrip())     # the box border spans the box
-        if typed is None and (box_text(rows, idxs, kind) or (kind == 'claude' and len(idxs) != 1)):
+        hidden = hidden_above(flat, idxs) if kind == 'claude' else 0
+        if typed is None and (box_text(rows, idxs, kind) or hidden or (kind == 'claude' and len(idxs) != 1)):
             return DRAFT                             # an empty Claude box is one empty row
-        if typed is not None and not same_text(box_rows(rows, idxs, kind), typed, width or 0):
+        if typed is not None and not same_text(box_rows(rows, idxs, kind), typed, width or 0, hidden):
             return 'its prompt box does not hold exactly the text fv typed'
     return None
 
@@ -923,7 +959,9 @@ def ready(name, kind_needed=None, queue=False, typed=None):
     return p, kind, st
 
 
-def _ready(name, kind_needed, queue, typed, cursor=None, pane=None):
+def _owned(name, kind_needed=None, pane=None):
+    """The pane of NAME and its agent, if fv may press keys there at all: one plain session name,
+    one pane, not synchronized, not in copy mode, owned by the real installed Claude Code."""
     if not SAFE_NAME.fullmatch(name):
         raise Refuse('Not sent: fv types only into sessions named with letters, digits, dot, dash or '
                      'underscore.')
@@ -949,6 +987,13 @@ def _ready(name, kind_needed, queue, typed, cursor=None, pane=None):
         raise Refuse('Not sent: the program in %s changed.' % name)
     if p['in_mode']:
         raise Refuse('Not sent: %s is scrolled back in copy mode. Press q in that session first.' % name)
+    if pane and p['pane'] != pane:
+        raise Refuse('Not sent: the pane of %s changed.' % name)
+    return p, kind
+
+
+def _ready(name, kind_needed, queue, typed, cursor=None, pane=None):
+    p, kind = _owned(name, kind_needed, pane)
     st, _ = board_raw(name)                  # raw: an old question still holds the prompt box
     if st is None:
         raise Refuse('Not sent: Falken has no readable state for %s, so fv cannot tell whether it is free.' % name)
@@ -960,8 +1005,6 @@ def _ready(name, kind_needed, queue, typed, cursor=None, pane=None):
                      'for after the current task.' % (name, name))
     if st not in FREE and st != 'working':
         raise Refuse('Not sent: %s is in a state fv does not know ("%s").' % (name, st))
-    if pane and p['pane'] != pane:
-        raise Refuse('Not sent: the pane of %s changed.' % name)
     rows, where = snapshot(p['pane'])
     why = screen_problem(rows, kind, typed=typed, width=p['width'])
     if not why and (cursor or typed is not None):
@@ -1030,8 +1073,11 @@ def cmd_send(args):
                 raise Refuse('Not sent: fv ran short of time.')
         except Refuse as e:
             raise Refuse('%s The text was typed into %s but Enter was not pressed; check its screen.' % (e, name))
+        # The board can say working after a turn ended without a hook (an Esc interrupt): only a
+        # turn running on screen means the text waits in line.
+        running = st == 'working' and turn_running(viewport(p['pane'])) is None
         keys(p, 'Enter')
-    if st == 'working':
+    if running:
         return 'Queued in %s behind the current task.' % name
     while left() > 1:
         time.sleep(0.5)
@@ -1046,6 +1092,68 @@ def cmd_send(args):
             break
     return ('Typed into %s and pressed Enter, but it has not started yet. Check with fv read %s --screen.'
             % (name, name))
+
+
+def turn_running(rows):
+    """Why ROWS (viewport()) do not show Claude Code in the middle of a turn, or None. Claude Code
+    shows "esc to interrupt" (cut to "esc to interr…" in a narrow pane) under its prompt box only
+    while a turn runs; a question or approval on screen means Esc would answer it instead."""
+    if rows is None:
+        return 'fv could not read its screen'
+    flat = [plain(r) for r in rows]
+    idxs = composer(flat, 'claude') or []
+    rest = '\n'.join(r for i, r in enumerate(flat) if not idxs or i != idxs[0])
+    if MENU.search(rest) or DIALOG.search(rest):
+        return 'it shows a question or approval, and Esc would answer it'
+    if not idxs:
+        return 'its prompt box is not on screen (a menu, picker or editor may be open)'
+    if not any(STOPPABLE.search(r) for r in flat[idxs[-1] + 1:]):
+        return 'its screen does not show a running turn ("esc to interrupt")'
+    return None
+
+
+def cmd_stop(args):
+    """Interrupt the turn NAME is running, the way Esc does in Claude Code. The session stays open:
+    fv never sends Ctrl-C, which a second time would quit Claude Code."""
+    if len(args) != 1:
+        raise Refuse('Usage: fv stop NAME (the exact session name).')
+    name = resolve(args[0], list(panes()), strict=True)
+    os.makedirs(FALKEN_DIR, mode=0o700, exist_ok=True)
+    with open(LOCK_FILE, 'a') as lock:
+        while True:                          # never between a send's typing and its Enter
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if left() < 12:
+                    raise Refuse('Not stopped: an fv send is still running. Try again in a moment.')
+                time.sleep(0.25)
+        try:
+            p, _ = _owned(name)
+        except Refuse as e:
+            raise Refuse(str(e).replace('Not sent:', 'Not stopped:', 1))
+        st, _ = board_raw(name)
+        if st == 'needs':
+            raise Refuse('Not stopped: %s is waiting on a question or approval, not running. Look with '
+                         'fv read %s --screen and answer it there.' % (name, name))
+        if st != 'working':
+            raise Refuse('Not stopped: %s is not working on anything (%s).' % (name, SAY.get(st, st or 'no state')))
+        why = turn_running(viewport(p['pane']))
+        if why:
+            raise Refuse('Not stopped: in %s, %s. Look with fv read %s --screen.' % (name, why, name))
+        keys(p, 'Escape')
+    while left() > 1 and time.monotonic() - START < 10:
+        time.sleep(0.5)
+        rows = viewport(p['pane'])
+        if turn_running(rows):
+            flat = [plain(r) for r in rows or []]
+            idxs = composer(flat, 'claude') or []
+            back = (' Its prompt went back into the input box, so clear or send it there before fv send.'
+                    if idxs and (box_text(rows, idxs, 'claude') or hidden_above(flat, idxs)) else '')
+            return ('Stopped the current turn in %s. The session is still open.%s Falken can keep showing '
+                    'it as working until its next prompt, so to give it a new instruction use fv send --queue %s.'
+                    % (name, back, name))
+    return 'Pressed Esc in %s, but it still looks busy. Check with fv read %s --screen.' % (name, name)
 
 
 def cmd_wait(args):
@@ -1085,6 +1193,8 @@ HELP = """fv - Falken sessions for voice agents. Commands:
                          send it on stdin instead:  fv send NAME <<'END'  (text lines)  END
                          Never start TEXT with ! ; start with / only for a slash command the user asked
                          for, and add --slash.
+  fv stop NAME           interrupt what the Claude Code agent in NAME is doing (like Esc); the session
+                         stays open. Use the exact session name. Only when the user asks to stop it.
   fv wait NAME           wait up to 25 s for NAME to finish
   fv switch NAME         show NAME on the phone screen
 Rules: talk to a coding agent with fv send, not by typing on the screen. After sending, run fv wait then
@@ -1098,7 +1208,8 @@ def main(argv):
     except Refuse as e:
         print(e)                            # fixed text: nothing from a session
         return 1
-    cmds = {'status': cmd_status, 'read': cmd_read, 'send': cmd_send, 'wait': cmd_wait, 'switch': cmd_switch}
+    cmds = {'status': cmd_status, 'read': cmd_read, 'send': cmd_send, 'wait': cmd_wait, 'switch': cmd_switch,
+            'stop': cmd_stop}
     if not argv or argv[0] in ('help', '-h', '--help'):
         out, rc = HELP, 0
     elif argv[0] not in cmds:

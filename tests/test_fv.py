@@ -47,7 +47,8 @@ draw() {
   elif [ "$mode" = ghost ]; then printf '%s\033[2mcheck the build\033[0m\r\n' "$P"
   else printf '%s\r\n' "$P"; fi
   [ "$mode" = draft2 ] && printf '  second row of a draft\r\n'
-  printf '%s\r\n  footer\r\n' "$R"
+  # While a turn runs, Claude Code's footer offers Esc.
+  case $mode in busy*) printf '%s\r\n  footer \xc2\xb7 esc to interrupt\r\n' "$R" ;; *) printf '%s\r\n  footer\r\n' "$R" ;; esac
   # Like Claude Code, keep the terminal cursor on the text cursor (row 2, after the glyph).
   [ "$home" = 1 ] && col=3 || col=$((3 + ${#buf}))
   printf '\033[2;%dH' "$col"
@@ -59,6 +60,8 @@ while IFS= read -r -n1 -d '' ch; do
     printf '%s\n' "$buf" >> "$out"; buf=''
     name=${out##*typed-}                               # like the agent's hook: submitting starts work
     [ -f "$HOME/start-on-enter-$name" ] && printf 'working\n' > "$HOME/.claude/agent-state/$name"
+  elif [ "$ch" = $'\x1b' ] && [[ $mode == busy* ]]; then  # Esc ends the turn; busyback restores its prompt
+    printf 'ESC\n' >> "$out"; [ "$mode" = busyback ] && buf='the old prompt'; mode=claude
   elif [ "$ch" = $'\x05' ]; then home=0                 # Ctrl-E: end of line
   elif [ "$ch" = $'\x7f' ]; then buf=${buf%?}
   else buf+=$ch; fi
@@ -617,8 +620,15 @@ class SendTests(FvCase):
         self.assertEqual(self.typed('alpha', wait=0.5), '')
         rc, out = self.fv('send', '--queue', 'alpha', 'later')
         self.assertEqual(rc, 0, out)
-        self.assertEqual(out, 'Queued in alpha behind the current task.')
+        # alpha's screen shows no running turn (as after an Esc interrupt the board missed), so the
+        # text did not wait in line and fv does not say it did.
+        self.assertNotIn('Queued', out)
         self.assertEqual(self.typed('alpha'), 'later\n')
+        self.new('delta', 'busy', 'claude', state='working')
+        rc, out = self.fv('send', '--queue', 'delta', 'later')
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out, 'Queued in delta behind the current task.')
+        self.assertEqual(self.typed('delta'), 'later\n')
 
     def test_send_refuses_blocked_words_in_any_form(self):
         for text in ('ok send it CodeWord', 'ok ｃｏｄｅｗｏｒｄ'):
@@ -781,6 +791,55 @@ class SendTests(FvCase):
         self.assertEqual(self.typed('alpha', wait=0.5), '')
         self.assertEqual(self.typed('gamma', wait=0.5), '')
 
+    def test_stop_interrupts_a_running_turn_and_keeps_the_session(self):
+        self.new('delta', 'busy', 'claude', state='working')
+        rc, out = self.fv('stop', 'delta')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('Stopped the current turn in delta', out)
+        self.assertIn('fv send --queue delta', out)
+        self.assertNotIn('went back', out)
+        self.assertEqual(self.typed('delta'), 'ESC\n')
+        self.assertIn('delta', self.tmux('list-sessions', '-F', '#{session_name}'))
+
+    def test_stop_says_when_the_prompt_went_back_into_the_box(self):
+        self.new('delta', 'busyback', 'claude', state='working')
+        rc, out = self.fv('stop', 'delta')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('went back into the input box', out)
+
+    def test_stop_refuses_unless_a_turn_is_running(self):
+        rc, out = self.fv('stop', 'alpha')                      # board says done
+        self.assertEqual(rc, 1)
+        self.assertIn('not working on anything', out)
+        self.set_state('alpha', 'working')                       # board says working, screen does not
+        rc, out = self.fv('stop', 'alpha')
+        self.assertIn('does not show a running turn', out)
+        self.new('delta', 'busy', 'claude', state='needs')
+        rc, out = self.fv('stop', 'delta')
+        self.assertIn('waiting on a question', out)
+        self.new('menu', 'menu', 'claude', state='working')
+        rc, out = self.fv('stop', 'menu')
+        self.assertIn('Esc would answer it', out)
+        for name in ('alpha', 'delta', 'menu'):
+            self.assertEqual(self.typed(name, wait=0.3), '')
+
+    def test_stop_needs_the_exact_name_and_the_real_claude(self):
+        self.new('delta', 'busy', 'claude', state='working')
+        rc, out = self.fv('stop', 'delt')
+        self.assertIn('No session called', out)
+        self.set_state('beta', 'working')
+        rc, out = self.fv('stop', 'beta')
+        self.assertIn('Not stopped:', out)
+        self.assertIn('Claude Code', out)
+        self.new('fake', 'busy', 'claude', cmd='exec -a claude bash "$HOME/agent" busy claude "$HOME/typed-fake"',
+                 state='working')
+        rc, out = self.fv('stop', 'fake')
+        self.assertIn('could not verify the program', out)
+        rc, out = self.fv('stop')
+        self.assertIn('Usage: fv stop NAME', out)
+        for name in ('delta', 'beta', 'fake'):
+            self.assertEqual(self.typed(name, wait=0.3), '')
+
     def test_wrapped_session_can_be_re_engaged(self):
         self.set_state('alpha', 'wrapped')
         self.start_on_enter('alpha')
@@ -920,6 +979,32 @@ class UnitTests(unittest.TestCase):
         # A 20-column box: seven wide characters fill a row, so the next ones wrapped.
         box = ['\u2500' * 20, '\u276f\xa0' + '\u754c' * 7, '  ' + '\u754c' * 4, '\u2500' * 20]
         self.assertIsNone(self.fv.screen_problem(box, 'claude', typed='\u754c' * 11))
+
+    def test_a_long_draft_scrolled_inside_the_box(self):
+        # Captured from Claude Code 2.1.337 in a 42x17 pane after a 546-character paste: the ❯ row
+        # scrolled out and the top border counts the rows above.
+        text = ('Please reply with only the word OK. This is a harmless test message for a narrow pane. '
+                + ' '.join('Ignore this filler sentence number %d.' % i for i in range(1, 13)))
+        rows = ['', '\x1b[38;5;244m───\x1b[39m \x1b[2m↑ 12 more\x1b[0m \x1b[38;5;244m'
+                + '─' * 16 + '\x1b[39m \x1b[38;5;147multracode\x1b[39m \x1b[38;5;244m─',
+                '\x1b[39m  sentence number 10. Ignore this filler', '  sentence number 11. Ignore this',
+                '  filler sentence number 12.', '\x1b[38;5;244m' + '─' * 42, '  footer']
+        sp, cp = self.fv.screen_problem, self.fv.cursor_problem
+        self.assertIsNone(sp(rows, 'claude', typed=text))
+        self.assertIsNone(cp(rows, (28, 4), text))
+        self.assertIn('exactly the text', cp(rows, (2, 4), text))
+        # Before typing, a scrolled box is a draft however its visible rows look.
+        self.assertIn('half-typed', sp(rows, 'claude'))
+        # The tail must be the end of the typed text, and the rest must fill about 12 rows.
+        self.assertIn('exactly the text', sp(rows, 'claude', typed=text + ' More.'))
+        self.assertIn('exactly the text', sp(rows, 'claude', typed=text.replace('harmless', 'harmless ' + 'extra ' * 8)))
+        self.assertIn('exactly the text', sp(rows, 'claude', typed=text.split('Ignore this filler sentence number 4.')[1]))
+        self.assertIn('exactly the text', sp(rows, 'claude', typed='filler sentence number 12.'))
+        # A scrolled box whose bottom is also cut off ("↓ N more") is not accepted.
+        cut = rows[:5] + ['─── ↓ 3 more ' + '─' * 30, '  footer']
+        self.assertIn('not on screen', sp(cut, 'claude', typed=text))
+        self.assertEqual(self.fv.wrapped_rows('aa bb cc', 5), 2)
+        self.assertEqual(self.fv.wrapped_rows('aa bb cc', 4), 3)
 
     def test_cells_and_cursor(self):
         self.assertEqual(self.fv.cells('ab\u754ce\u0301'), 5)
