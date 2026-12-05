@@ -1176,7 +1176,7 @@ def _ready(name, kind_needed, queue, typed, cursor=None, pane=None):
     if st not in FREE and st != 'working':
         raise Refuse('Not sent: %s is in a state fv does not know ("%s").' % (name, st))
     rows, where = snapshot(p['pane'])
-    if st == 'stopped' and typed is None and turn_running(rows) is None:
+    if st != 'working' and typed is None and turn_running(rows) is None:   # the screen shows a turn running
         if not queue:
             raise Refuse('Not sent: %s is busy. Wait with fv wait %s, or add --queue to queue it '
                          'for after the current task.' % (name, name))

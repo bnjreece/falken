@@ -429,6 +429,14 @@ class StatusReadTests(FvCase):
         self.assertEqual(rc, 0, out)
         self.assertTrue(out.startswith('QUEUED:'), out)
 
+    def test_a_running_turn_on_screen_refuses_a_plain_send_whatever_the_board_says(self):
+        for state in ('idle', 'done', 'wrapped'):
+            name = 'run-' + state
+            self.new(name, 'busy', 'claude', state=state)
+            rc, out = self.fv('send', name, 'more')
+            self.assertIn('%s is busy' % name, out)
+            self.assertEqual(self.typed(name, wait=0.3), '', state)
+
     def test_stale_needs_reads_as_idle(self):
         self.set_state('gamma', 'needs', age=9 * 3600)
         rc, out = self.fv('status')
