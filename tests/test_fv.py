@@ -603,7 +603,7 @@ class SendTests(FvCase):
         rc, out = self.fv('send', 'alpha', 'hello')
         self.assertEqual(rc, 0, out)
         self.assertEqual(self.typed('alpha'), 'hello\n')
-        self.assertIn('Typed into alpha and pressed Enter, but it has not started yet.', out)
+        self.assertIn('UNSURE: fv typed into alpha and pressed Enter, but it has not started yet.', out)
 
     def test_send_never_types_into_a_plain_shell(self):
         rc, out = self.fv('send', 'gamma', 'rm -rf /')
@@ -965,7 +965,7 @@ class SendTests(FvCase):
         self.new('delta', 'busy', 'claude', claude='sid-delta', state='working')
         rc, out = self.fv('stop', 'delta')
         self.assertEqual(rc, 0, out)
-        self.assertEqual(out, 'Stopped the current turn in delta. The session is still open.')
+        self.assertEqual(out, 'STOPPED: the current turn in delta. The session is still open.')
         self.assertIn('delta - stopped (interrupted)', self.fv('status')[1])
         self.assertEqual(self.typed('delta'), 'ESC\n')
         self.assertIn('delta', self.tmux('list-sessions', '-F', '#{session_name}'))
@@ -987,7 +987,7 @@ class SendTests(FvCase):
         self.new('delta', 'busyback', 'claude', state='working')
         rc, out = self.fv('stop', 'delta')
         self.assertEqual(rc, 0, out)
-        self.assertIn('Pressed Esc in delta', out)
+        self.assertIn('UNSURE: fv pressed Esc in delta', out)
         self.assertIn('transcript does not confirm', out)
         self.assertIn('fv send --queue delta', out)
 
@@ -1011,20 +1011,40 @@ class SendTests(FvCase):
         self.assertIn('fv clear delta deletes it', out)
         rc, out = self.fv('clear', 'delta')
         self.assertEqual(rc, 0, out)
-        self.assertIn('Cleared the draft in delta. It said: "half typed"', out)
+        self.assertIn('CLEARED: the draft in delta. It said: "half typed"', out)
         self.assertIn('Ctrl-Y', out)
         rc, out = self.fv('clear', 'delta')
-        self.assertIn('There is no draft in delta', out)
+        self.assertIn('EMPTY: there is no draft in delta', out)
         self.start_on_enter('delta')
         rc, out = self.fv('send', 'delta', 'hello')
         self.assertEqual(rc, 0, out)
         self.assertEqual(self.typed('delta'), 'hello\n')
 
+    def test_clear_never_presses_down_twice_from_one_row(self):
+        self.new('delta', 'draft', 'claude')
+        fv = self.in_process()
+        p, _ = fv._owned('delta')
+        top = '\u2500' * 40
+        n = [0]
+
+        def frozen(pane):                    # the box never moves; only a spinner above it changes
+            n[0] += 1
+            return (['spin %d' % n[0], top, '\u276f\u00a0first line', '  second line', top, '  footer'], (5, 2))
+        sent = []
+        with mock.patch.object(fv, 'snapshot', frozen), \
+                mock.patch.object(fv, 'guard', lambda *a, **k: None), \
+                mock.patch.object(fv, 'typing_clock', lambda p: 0), \
+                mock.patch.object(fv, 'keys', lambda *a, **k: sent.append(a[1:])):
+            with self.assertRaises(fv.Refuse) as e:
+                fv.cmd_clear(['delta'])
+        self.assertIn('did not show', str(e.exception))
+        self.assertEqual([k for k in sent if 'Down' in k], [('Down',)])
+
     def test_clear_removes_spaces_the_cursor_sits_before(self):
         self.new('sp', 'spaces', 'claude')
         rc, out = self.fv('clear', 'sp')
         self.assertEqual(rc, 0, out)
-        self.assertIn('Cleared blank space', out)
+        self.assertIn('CLEARED: blank space', out)
         self.start_on_enter('sp')
         rc, out = self.fv('send', 'sp', 'hi')
         self.assertEqual(rc, 0, out)
@@ -1035,15 +1055,21 @@ class SendTests(FvCase):
         time.sleep(0.5)
         rc, out = self.fv('clear', 'long')
         self.assertEqual(rc, 0, out)
-        self.assertIn('Cleared the draft in long', out)
+        self.assertIn('CLEARED: the draft in long', out)
         self.assertIn('only part of a long draft', out)
-        self.assertIn('There is no draft', self.fv('clear', 'long')[1])
+        self.assertIn('EMPTY: there is no draft', self.fv('clear', 'long')[1])
 
     def test_clear_refuses_questions_menus_shells_and_loose_names(self):
         self.new('delta', 'draft', 'claude', state='needs')
         self.assertIn('waiting on a question', self.fv('clear', 'delta')[1])
         self.new('menu', 'menu', 'claude')
-        self.assertIn('not on screen', self.fv('clear', 'menu')[1])
+        fv = self.in_process()
+        sent = []
+        with mock.patch.object(fv, 'keys', lambda *a, **k: sent.append(a)):
+            with self.assertRaises(fv.Refuse) as e:
+                fv.cmd_clear(['menu'])
+        self.assertIn('not on screen', str(e.exception))
+        self.assertEqual(sent, [])                                   # not even Ctrl-E
         self.assertIn('Not cleared:', self.fv('clear', 'gamma')[1])
         self.assertIn('No session called', self.fv('clear', 'delt')[1])
         self.assertIn('Usage: fv clear NAME', self.fv('clear')[1])
@@ -1113,6 +1139,17 @@ class WaitSwitchTests(FvCase):
         self.fv('wait', 'alpha')                                  # the default is short: dead air for a voice
         self.assertLess(time.time() - start, 11)
 
+    def test_wait_never_reads_a_session_that_replaced_the_one_it_waited_on(self):
+        fv = self.in_process()
+        real = fv.panes()
+        swapped = dict(real)
+        swapped['alpha'] = dict(real['alpha'], pane='%999')
+        calls = iter([real, swapped])
+        with mock.patch.object(fv, 'panes', lambda: next(calls)), \
+                mock.patch.object(fv, 'live_state', lambda *a, **k: ('done', 1)):
+            out = fv.cmd_wait(['alpha'])
+        self.assertEqual(out, 'GONE: alpha closed or changed while fv waited.')
+
     def test_every_call_is_logged_without_the_text_sent(self):
         self.start_on_enter('alpha')
         self.fv('send', 'alpha', 'secret plan words')
@@ -1121,6 +1158,12 @@ class WaitSwitchTests(FvCase):
         self.assertRegex(log, r'send alpha [0-9.]+s rc=0\n')
         self.assertRegex(log, r'status - [0-9.]+s rc=0\n')
         self.assertNotIn('secret', log)
+        self.fv('status', 'private words here')
+        self.fv('private', 'words')
+        self.fv('send', 'private thought', stdin='')
+        log = (self.home / '.falken/fv.log').read_text()
+        self.assertNotIn('private', log)
+        self.assertIn(' other - ', log)
         self.assertEqual((self.home / '.falken/fv.log').stat().st_mode & 0o777, 0o600)
 
     def test_switch_without_a_phone_connection_says_so(self):
