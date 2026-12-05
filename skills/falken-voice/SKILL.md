@@ -13,6 +13,12 @@ Keep project build commands, conventions and release requirements in the project
 
 A wrapped session is parked until the user explicitly approves resuming that specific session. Read-only checks are fine. Before assigning, sending or queuing, check the stored state on the Falken host in `~/.claude/agent-state/<exact-session-name>`. FV can display a live state that differs from the stored wrap. If you cannot verify the state, stop before writing. A general “continue” calls for clarification. Leave the wrap in place and keep the work parked, including in other sessions, until the user approves. Apply this to the orchestrator too.
 
+## Following up on active work
+
+While coordinating work, proactively check the sessions you oversee at handoffs and periodically while work is outstanding. Use a read-only status check. Skip wrapped sessions, including their handoffs and follow-ups, unless the user explicitly asks about one. Handle an escalation or a session waiting on a decision before routine idle sessions.
+
+For an idle or finished session with an outstanding assignment, check its latest reply. Report a verified result, resolve a blocker within your authority, or give the owning session its next authorized step. Ask the user only when their decision or permission is needed. Idle alone is no reason to assign more work. Space checks out and stop once the assignments are resolved. Keep monitoring out of synchronous voice waits so the user can keep speaking.
+
 ## Orchestrator updates
 
 Lead every voice or text status update with what the user needs to do. If nothing is needed, say “Nothing needed from you.” If work depends on the user, ask for the specific decision, input or approval in the first sentence. Give the outcome or next step in one short sentence, then stop. Include more detail when the user asks or needs it to make an informed decision. Keep required approval previews complete.
