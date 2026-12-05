@@ -46,6 +46,7 @@ ORDER = {'needs': 0, 'working': 1, 'stopped': 2, 'done': 2, 'idle': 3, 'wrapped'
 SAY = {'needs': 'needs you', 'working': 'working', 'done': 'done', 'stopped': 'stopped (interrupted)',
        'idle': 'idle', 'wrapped': 'wrapped', 'unknown': 'in an unknown state'}
 FREE = ('idle', 'done', 'wrapped', 'stopped')
+INTERRUPTED = ('[Request interrupted by user]', '[Request interrupted by user for tool use]')
 AGENTS = ('claude', 'codex', 'copilot')
 SAFE_NAME = re.compile(r'[A-Za-z0-9_.-]+')   # session names fv will type into (they go in a tmux format)
 OPTIONS = ('--queue', '--slash')
@@ -216,44 +217,54 @@ def board_raw(name, now=None):
 
 
 def interrupted_at(path, since):
-    """When the turn in the Claude transcript PATH was interrupted (epoch seconds), if its newest
-    turn record is that interrupt and was written at or after SINCE; else None. Claude Code fires
-    no hook on an Esc interrupt, so the board keeps saying working until the next prompt."""
+    """When the turn in the Claude transcript PATH was interrupted (epoch seconds), else None.
+    Claude Code fires no hook on an Esc interrupt, so the board keeps saying working until the
+    next prompt. Only Claude Code's own marker counts, only as the newest timestamped record of the
+    main conversation (after it Claude writes only untimestamped bookkeeping; any newer prompt,
+    request, reply or attachment means a turn started), only when the file ends in a complete
+    line, and only when it is newer than the board's last write at SINCE."""
     if not path:
         return None
     try:
         with open(path, 'rb') as f:
             f.seek(0, 2)
-            f.seek(max(0, f.tell() - (1 << 16)))
+            start = max(0, f.tell() - (1 << 16))
+            f.seek(start)
             data = f.read()
     except OSError:
         return None
-    for line in reversed(data.split(b'\n')):
+    if not data.endswith(b'\n'):
+        return None                          # a record is still being written
+    lines = data.split(b'\n')
+    for line in reversed(lines[1:] if start else lines):   # a cut first piece is not a record
+        if not line.strip():
+            continue
         try:
             rec = json.loads(line)
         except ValueError:
+            return None
+        if not isinstance(rec, dict):
+            return None
+        if rec.get('isSidechain') or 'timestamp' not in rec:
             continue
-        if (not isinstance(rec, dict) or rec.get('type') not in ('user', 'assistant')
-                or rec.get('isSidechain') or rec.get('isMeta')):
-            continue
-        if not _interrupt(rec):
+        if not (rec.get('type') == 'user' and not rec.get('isMeta') and _text(rec) in INTERRUPTED):
             return None
         try:
             when = datetime.fromisoformat(str(rec.get('timestamp')).replace('Z', '+00:00')).timestamp()
         except ValueError:
             return None
-        return when if when >= since - 1 else None
+        return when if when > since else None
     return None
 
 
-def live_state(name, path, now=None):
+def live_state(name, path, pane=None, now=None):
     """board_state(), except that a board still saying working after the turn was interrupted
-    reads as stopped, aged from the interrupt."""
+    reads as stopped, aged from the interrupt, unless PANE's screen shows a turn running."""
     now = now if now is not None else time.time()
     st, age = board_state(name, now)
     if st == 'working' and age is not None:
         when = interrupted_at(path, now - age)
-        if when is not None:
+        if when is not None and not (pane and turn_running(viewport(pane)) is None):
             return 'stopped', max(0.0, now - when)
     return st, age
 
@@ -759,7 +770,7 @@ def whole_draft(p, total):
         if len(got) == total:
             return [got[n] for n in range(total)]
         step = min(len(idxs), total - 1 - cur)
-        if step <= 0:
+        if step <= 0 or left() < 5:
             return None
         keys(p, *['Down'] * step)
         cur += step
@@ -821,12 +832,16 @@ def keys(p, *what, literal=None):
 
 
 def typing_clock(p):
-    """When a person last pressed a key in a tmux client attached to P's session (tmux's
-    client_activity; keys fv sends with send-keys or paste-buffer do not move it), or None."""
-    out = tmux('list-clients', '-t', p['sid'], '-F', '#{client_activity}')
-    if out is None:
+    """When a person last pressed a key in a tmux client showing P's window, from any session that
+    window is linked into (tmux's client_activity, in whole seconds; keys fv sends with send-keys
+    or paste-buffer do not move it); 0 with no such client, None if tmux could not say."""
+    out = tmux('display-message', '-p', '-t', p['pane'], '#{window_id}', ';',
+               'list-clients', '-F', '#{window_id} #{client_activity}')
+    lines = (out or '').split('\n')
+    if out is None or not re.fullmatch(r'@\d+', lines[0].strip()):
         return None
-    return max([int(v) for v in out.split() if v.isdigit()] or [0])
+    times = [int(t) for w, _, t in (l.partition(' ') for l in lines[1:]) if w == lines[0].strip() and t.isdigit()]
+    return max(times or [0])
 
 
 def snapshot(pane):
@@ -955,7 +970,7 @@ def cmd_status(args):
     rows = []
     for name, p in ps.items():
         kind, path = agent_of(p, table)
-        st, age = live_state(name, path)
+        st, age = live_state(name, path, p['pane'])
         title = reply = None
         if path and left() > 8:
             turn = last_turn(path)
@@ -992,7 +1007,7 @@ def cmd_read(args):
     name = resolve(' '.join(rest), list(ps), strict=False)
     p = ps[name]
     kind, path = agent_of(p, ps_table())
-    st, age = live_state(name, path)
+    st, age = live_state(name, path, p['pane'])
     head = '%s is %s%s.' % (name, SAY.get(st, st), ' (' + human(age) + ')' if age is not None else '')
     if scr or not path:
         why = '' if scr else ' (%s has no transcript fv can read, so this is the screen)' % kind
@@ -1100,7 +1115,7 @@ def _ready(name, kind_needed, queue, typed, cursor=None, pane=None):
     p, kind = _owned(name, kind_needed, pane)
     st, age = board_raw(name)                # raw: an old question still holds the prompt box
     if st == 'working' and interrupted_at(p['transcript'], time.time() - age) is not None:
-        st = 'stopped'
+        st = 'stopped'                       # unless the screen below says a turn is running
     if st is None:
         raise Refuse('Not sent: Falken has no readable state for %s, so fv cannot tell whether it is free.' % name)
     if st == 'needs':
@@ -1112,6 +1127,11 @@ def _ready(name, kind_needed, queue, typed, cursor=None, pane=None):
     if st not in FREE and st != 'working':
         raise Refuse('Not sent: %s is in a state fv does not know ("%s").' % (name, st))
     rows, where = snapshot(p['pane'])
+    if st == 'stopped' and typed is None and turn_running(rows) is None:
+        if not queue:
+            raise Refuse('Not sent: %s is busy. Wait with fv wait %s, or add --queue to queue it '
+                         'for after the current task.' % (name, name))
+        st = 'working'
     why = screen_problem(rows, kind, typed=typed, width=p['width'])
     if not why and (cursor or typed is not None):
         why = cursor_problem(rows, where, typed)
@@ -1170,6 +1190,10 @@ def cmd_send(args):
         # interrupt" while text sits in its box.
         running = st == 'working' and turn_running(p['rows']) is None
         clock = typing_clock(p)
+        # Whole seconds: only a clock at least 2 s old is sure to move at the next keypress.
+        if clock is None or time.time() - clock < 2:
+            raise Refuse('Not sent: someone is typing in %s right now (or tmux could not say). Nothing was '
+                         'typed; try again in a moment.' % name)
         if left() < 6:
             raise Refuse('Not sent: fv ran short of time before typing. Nothing was typed; try again.')
         before = os.path.getmtime(os.path.join(BOARD, name))
@@ -1264,7 +1288,8 @@ def cmd_stop(args):
             raise Refuse(str(e).replace('Not sent:', 'Not stopped:', 1))
         st, age = board_raw(name)
         since = time.time() - (age or 0)
-        if st == 'working' and interrupted_at(p['transcript'], since) is not None:
+        if (st == 'working' and interrupted_at(p['transcript'], since) is not None
+                and turn_running(viewport(p['pane'])) is not None):
             st = 'stopped'
         if st == 'needs':
             raise Refuse('Not stopped: %s is waiting on a question or approval, not running. Look with '
@@ -1284,15 +1309,15 @@ def cmd_stop(args):
         idxs = composer(flat, 'claude') or []
         rest = '\n'.join(r for i, r in enumerate(flat) if not idxs or i != idxs[0])
         if idxs and not (MENU.search(rest) or DIALOG.search(rest)) and turn_running(rows):
-            back = (' Its prompt went back into the input box, so clear or send it there before fv send.'
-                    if idxs and (box_text(rows, idxs, 'claude') or hidden_above(flat, idxs)) else '')
             if interrupted_at(p['transcript'], since) is not None:
-                return 'Stopped the current turn in %s. The session is still open.%s' % (name, back)
-            # Stopped before it wrote anything: Claude Code drops that turn from the transcript, so
-            # only the screen shows the stop and the board keeps saying working until the next prompt.
-            return ('Stopped the current turn in %s. The session is still open.%s fv status may still say '
-                    'working until its next prompt; to give it a new instruction use fv send --queue %s.'
-                    % (name, back, name))
+                return 'Stopped the current turn in %s. The session is still open.' % name
+            # Typing in its box also hides "esc to interrupt", and Claude Code records nothing when
+            # it stops before replying, so the screen alone does not prove the stop.
+            return ('Pressed Esc in %s. Its screen no longer shows a running turn, but its transcript does not '
+                    'confirm the stop (Claude Code records nothing when it stops before replying). Check with '
+                    'fv read %s --screen; if the prompt went back into its input box, clear or send it there. '
+                    'Until its next prompt fv may still call it working, so use fv send --queue %s.'
+                    % (name, name, name))
     return ('Pressed Esc in %s, but fv could not confirm the turn stopped. Check with fv read %s --screen.'
             % (name, name))
 
@@ -1305,12 +1330,13 @@ def cmd_wait(args):
     ps = panes()
     name = resolve(' '.join(args), list(ps), strict=False)
     _, path = agent_of(ps[name], ps_table())
+    pane = ps[name]['pane']
     secs = max(0, min(secs, int(left() - 1)))
     end = time.monotonic() + secs
-    st, _ = live_state(name, path)
+    st, _ = live_state(name, path, pane)
     while st == 'working' and time.monotonic() < end:
         time.sleep(0.5)
-        st, _ = live_state(name, path)
+        st, _ = live_state(name, path, pane)
     if st == 'working':
         return '%s is still working after %d more seconds. Wait again or check later.' % (name, secs)
     return '%s is %s. Read the result with fv read %s.' % (name, SAY.get(st, st), name)

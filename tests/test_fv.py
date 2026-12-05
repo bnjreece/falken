@@ -64,6 +64,10 @@ while IFS= read -r -n1 -d '' ch; do
     [ -f "$HOME/start-on-enter-$name" ] && printf 'working\n' > "$HOME/.claude/agent-state/$name"
   elif [ "$ch" = $'\x1b' ] && [[ $mode == busy* ]]; then  # Esc ends the turn; busyback restores its prompt
     printf 'ESC\n' >> "$out"; [ "$mode" = busyback ] && buf='the old prompt'; mode=claude
+    # Like Claude Code after it has started replying: the transcript records the interrupt.
+    t="$HOME/.claude/projects/-proj/sid-${out##*typed-}.jsonl"
+    [ -f "$t" ] && printf '{"type":"user","timestamp":"%s","message":{"role":"user","content":"[Request interrupted by user]"}}\n' \
+      "$(date -u +%Y-%m-%dT%H:%M:%S.999Z)" >> "$t"
   elif [ "$ch" = $'\x05' ]; then home=0                 # Ctrl-E: end of line
   elif [ "$ch" = $'\x7f' ]; then buf=${buf%?}
   else buf+=$ch; fi
@@ -375,6 +379,40 @@ class StatusReadTests(FvCase):
         # An interrupt older than the board's last write is an earlier turn: still working.
         self.set_state('alpha', 'working', age=10)
         self.assertIn('alpha - working', self.fv('status')[1])
+
+    def test_only_the_newest_exact_interrupt_marker_means_stopped(self):
+        from datetime import datetime, timezone
+        fv = self.in_process()
+        def iso(t):
+            return datetime.fromtimestamp(t, timezone.utc).isoformat().replace('+00:00', 'Z')
+        now = time.time()
+        marker = self.chain('user', '[Request interrupted by user]', timestamp=iso(now - 5))
+        cases = {
+            'marker then bookkeeping': ([marker, json.dumps({'type': 'ai-title', 'aiTitle': 'x'})], True),
+            'a prompt quoting the marker': ([self.chain('user', '[Request interrupted by user] in my logs, why?',
+                                                        timestamp=iso(now - 5))], False),
+            'a newer queued prompt': ([marker, self.chain('attachment', timestamp=iso(now - 2),
+                                                          attachment={'type': 'queued_command', 'prompt': 'go'})], False),
+            'a newer request': ([marker, json.dumps({'type': 'api-request', 'timestamp': iso(now - 2)})], False),
+        }
+        for label, (lines, stopped) in cases.items():
+            self.transcript.write_text('\n'.join(lines) + '\n')
+            self.assertEqual(fv.interrupted_at(str(self.transcript), now - 60) is not None, stopped, label)
+        self.transcript.write_text(marker + '\n{"type": "user", "timest')      # still being written
+        self.assertIsNone(fv.interrupted_at(str(self.transcript), now - 60))
+        self.transcript.write_text(marker + '\n')
+        self.assertIsNone(fv.interrupted_at(str(self.transcript), now - 1))      # board written after it
+
+    def test_a_running_turn_on_screen_outweighs_an_interrupt_marker(self):
+        from datetime import datetime, timezone
+        (self.home / '.claude/projects/-proj/sid-delta.jsonl').write_text(json.dumps(
+            {'type': 'user', 'timestamp': datetime.fromtimestamp(time.time() - 30, timezone.utc).isoformat(),
+             'message': {'role': 'user', 'content': '[Request interrupted by user]'}}) + '\n')
+        self.new('delta', 'busy', 'claude', claude='sid-delta', state='working')
+        self.assertIn('delta - working', self.fv('status')[1])
+        rc, out = self.fv('send', 'delta', 'more')
+        self.assertIn('delta is busy', out)
+        self.assertEqual(self.typed('delta', wait=0.3), '')
 
     def test_stale_needs_reads_as_idle(self):
         self.set_state('gamma', 'needs', age=9 * 3600)
@@ -903,20 +941,23 @@ class SendTests(FvCase):
         self.assertEqual(self.typed('gamma', wait=0.5), '')
 
     def test_stop_interrupts_a_running_turn_and_keeps_the_session(self):
-        self.new('delta', 'busy', 'claude', state='working')
+        (self.home / '.claude/projects/-proj/sid-delta.jsonl').write_text('')
+        self.new('delta', 'busy', 'claude', claude='sid-delta', state='working')
         rc, out = self.fv('stop', 'delta')
         self.assertEqual(rc, 0, out)
-        self.assertIn('Stopped the current turn in delta', out)
-        self.assertIn('fv send --queue delta', out)
-        self.assertNotIn('went back', out)
+        self.assertEqual(out, 'Stopped the current turn in delta. The session is still open.')
+        self.assertIn('delta - stopped (interrupted)', self.fv('status')[1])
         self.assertEqual(self.typed('delta'), 'ESC\n')
         self.assertIn('delta', self.tmux('list-sessions', '-F', '#{session_name}'))
 
-    def test_stop_says_when_the_prompt_went_back_into_the_box(self):
+    def test_stop_without_a_transcript_record_says_it_is_unconfirmed(self):
+        # Stopped before replying: Claude Code records nothing and puts the prompt back in the box.
         self.new('delta', 'busyback', 'claude', state='working')
         rc, out = self.fv('stop', 'delta')
         self.assertEqual(rc, 0, out)
-        self.assertIn('went back into the input box', out)
+        self.assertIn('Pressed Esc in delta', out)
+        self.assertIn('transcript does not confirm', out)
+        self.assertIn('fv send --queue delta', out)
 
     def test_a_long_draft_is_read_back_whole_before_enter(self):
         text = 'Please keep the file. ' + ' '.join('Filler sentence number %d goes here.' % i for i in range(1, 15))
