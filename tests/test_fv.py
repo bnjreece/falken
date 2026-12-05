@@ -590,7 +590,8 @@ class SendTests(FvCase):
         rc, out = self.fv('send', 'alpha', 'run the', 'tests\nplease')
         self.assertEqual(rc, 0, out)
         self.assertEqual(self.typed('alpha'), 'run the tests please\n')
-        self.assertEqual(out, 'Sent to alpha. It is working on it now. Use fv wait alpha, then fv read alpha.')
+        self.assertEqual(out, 'SENT: to alpha; it is working on it now. Tell the user, then stop and listen. '
+                              'When they ask for the result, run fv wait alpha (it returns the reply once done).')
 
     def test_send_reads_text_from_stdin(self):
         self.start_on_enter('alpha')
@@ -697,7 +698,7 @@ class SendTests(FvCase):
         self.assertIn('delta is busy', self.fv('send', 'delta', 'x', '--queue')[1])
         self.assertIn('Unknown option --now', self.fv('send', '--now', 'delta', 'x')[1])
         rc, out = self.fv('send', '--queue', '--', 'delta', '--literally')
-        self.assertEqual((rc, out), (0, 'Queued in delta behind the current task.'))
+        self.assertEqual((rc, out), (0, 'QUEUED: in delta behind the current task. Tell the user, then stop and listen. When they ask for the result, run fv wait delta.'))
         self.assertEqual(self.typed('delta'), '--literally\n')
 
     def test_stdin_that_never_ends_is_refused_in_time(self):
@@ -777,7 +778,7 @@ class SendTests(FvCase):
         self.new('delta', 'busy', 'claude', state='working')
         rc, out = self.fv('send', '--queue', 'delta', 'later')
         self.assertEqual(rc, 0, out)
-        self.assertEqual(out, 'Queued in delta behind the current task.')
+        self.assertEqual(out, 'QUEUED: in delta behind the current task. Tell the user, then stop and listen. When they ask for the result, run fv wait delta.')
         self.assertEqual(self.typed('delta'), 'later\n')
 
     def test_send_refuses_blocked_words_in_any_form(self):
@@ -1087,7 +1088,7 @@ class SendTests(FvCase):
         self.start_on_enter('alpha')
         rc, out = self.fv('send', 'alpha', 'pick this back up')
         self.assertEqual(rc, 0, out)
-        self.assertIn('Sent to alpha', out)
+        self.assertIn('SENT: to alpha', out)
 
 
 class WaitSwitchTests(FvCase):
@@ -1097,15 +1098,30 @@ class WaitSwitchTests(FvCase):
         start = time.time()
         rc, out = self.fv('wait', 'alpha', '10')
         self.assertLess(time.time() - start, 6)
-        self.assertEqual(out, 'alpha is done. Read the result with fv read alpha.')
+        self.assertTrue(out.startswith('DONE: alpha is done'), out)
+        self.assertIn('Last prompt:', out)                        # the reply comes with it: no fv read
 
     def test_wait_times_out_and_is_capped(self):
         self.set_state('alpha', 'working')
         rc, out = self.fv('wait', 'alpha', '1')
-        self.assertEqual(out, 'alpha is still working after 1 more seconds. Wait again or check later.')
+        self.assertEqual(out, 'RUNNING: alpha is still working. Tell the user it is still running. Do not run '
+                              'fv wait again unless the user asks.')
         fv = load_fv()
-        self.assertEqual(fv.WAIT_MAX, 25)
+        self.assertEqual((fv.WAIT_DEFAULT, fv.WAIT_MAX), (8, 20))
         self.assertLess(fv.WAIT_MAX, fv.BUDGET)
+        start = time.time()
+        self.fv('wait', 'alpha')                                  # the default is short: dead air for a voice
+        self.assertLess(time.time() - start, 11)
+
+    def test_every_call_is_logged_without_the_text_sent(self):
+        self.start_on_enter('alpha')
+        self.fv('send', 'alpha', 'secret plan words')
+        self.fv('status')
+        log = (self.home / '.falken/fv.log').read_text()
+        self.assertRegex(log, r'send alpha [0-9.]+s rc=0\n')
+        self.assertRegex(log, r'status - [0-9.]+s rc=0\n')
+        self.assertNotIn('secret', log)
+        self.assertEqual((self.home / '.falken/fv.log').stat().st_mode & 0o777, 0o600)
 
     def test_switch_without_a_phone_connection_says_so(self):
         rc, out = self.fv('switch', 'beta')
