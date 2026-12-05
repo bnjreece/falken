@@ -264,13 +264,16 @@ def interrupted_at(path, since):
 
 def live_state(name, path, pane=None, now=None):
     """board_state(), except that a board still saying working after the turn was interrupted
-    reads as stopped, aged from the interrupt, unless PANE's screen shows a turn running."""
+    reads as stopped, aged from the interrupt, unless PANE's screen shows a turn running; and a
+    board saying idle, done or wrapped reads as working while PANE's screen shows a turn running."""
     now = now if now is not None else time.time()
     st, age = board_state(name, now)
     if st == 'working' and age is not None:
         when = interrupted_at(path, now - age)
         if when is not None and not (pane and turn_running(viewport(pane)) is None):
             return 'stopped', max(0.0, now - when)
+    if st in ('idle', 'done', 'wrapped') and pane and turn_running(viewport(pane)) is None:
+        return 'working', None               # a stale board: the screen shows a turn running
     return st, age
 
 
