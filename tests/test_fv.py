@@ -443,6 +443,17 @@ class StatusReadTests(FvCase):
             self.assertIn('%s - working' % name, self.fv('status')[1])
             rc, out = self.fv('wait', name, '0')
             self.assertTrue(out.startswith('RUNNING:'), (state, out))
+            rc, out = self.fv('stop', name)
+            self.assertNotIn('not working on anything', out)
+            self.assertIn('ESC', self.typed(name))
+
+    def test_quoted_question_text_does_not_hide_a_running_turn_from_status(self):
+        fv = load_fv()
+        top = '\u2500' * 40
+        rows = ['Earlier: Do you want to proceed?', top, '\u276f\u00a0', top, '  esc to interrupt']
+        self.assertTrue(fv.footer_running(rows))
+        self.assertIsNotNone(fv.turn_running(rows))          # keys stay strict
+        self.assertFalse(fv.footer_running(rows[:-1] + ['  ? for shortcuts']))
 
     def test_stale_needs_reads_as_idle(self):
         self.set_state('gamma', 'needs', age=9 * 3600)

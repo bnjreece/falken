@@ -270,9 +270,9 @@ def live_state(name, path, pane=None, now=None):
     st, age = board_state(name, now)
     if st == 'working' and age is not None:
         when = interrupted_at(path, now - age)
-        if when is not None and not (pane and turn_running(viewport(pane)) is None):
+        if when is not None and not (pane and footer_running(viewport(pane))):
             return 'stopped', max(0.0, now - when)
-    if st in ('idle', 'done', 'wrapped') and pane and turn_running(viewport(pane)) is None:
+    if st in ('idle', 'done', 'wrapped') and pane and footer_running(viewport(pane)):
         return 'working', None               # a stale board: the screen shows a turn running
     return st, age
 
@@ -1340,6 +1340,17 @@ def turn_running(rows):
     return None
 
 
+def footer_running(rows):
+    """True when ROWS show Claude Code's "esc to interrupt" right under its prompt box. For reporting
+    state only: text quoted earlier on screen does not matter here (turn_running(), which guards keys,
+    stays strict about questions anywhere on screen)."""
+    if rows is None:
+        return False
+    flat = [plain(r) for r in rows]
+    idxs = composer(flat, 'claude') or []
+    return bool(idxs) and any(STOPPABLE.search(r) for r in flat[idxs[-1] + 1:idxs[-1] + 4])
+
+
 def cmd_stop(args):
     """Interrupt the turn NAME is running, the way Esc does in Claude Code. The session stays open:
     fv never sends Ctrl-C, which a second time would quit Claude Code."""
@@ -1368,9 +1379,12 @@ def cmd_stop(args):
         if st == 'needs':
             raise Refuse('Not stopped: %s is waiting on a question or approval, not running. Look with '
                          'fv read %s --screen and answer it there.' % (name, name))
+        rows = viewport(p['pane'])
+        if st in ('idle', 'done', 'wrapped') and footer_running(rows):
+            st = 'working'                   # a stale board: the screen shows a turn running
         if st != 'working':
             raise Refuse('Not stopped: %s is not working on anything (%s).' % (name, SAY.get(st, st or 'no state')))
-        why = turn_running(viewport(p['pane']))
+        why = turn_running(rows)
         if why:
             raise Refuse('Not stopped: in %s, %s. Look with fv read %s --screen.' % (name, why, name))
         esc_at = time.time()
