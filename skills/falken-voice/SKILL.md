@@ -13,6 +13,10 @@ Keep project build commands, conventions and release requirements in the project
 
 A wrapped session is parked until the user explicitly approves resuming that specific session. Read-only checks are fine. Before assigning, sending or queuing, check the stored state on the Falken host in `~/.claude/agent-state/<exact-session-name>`. FV can display a live state that differs from the stored wrap. If you cannot verify the state, stop before writing. A general “continue” calls for clarification. Leave the wrap in place and keep the work parked, including in other sessions, until the user approves. Apply this to the orchestrator too.
 
+## Orchestrator updates
+
+Lead every voice or text status update with what the user needs to do. If nothing is needed, say “Nothing needed from you.” If work depends on the user, ask for the specific decision, input or approval in the first sentence. Give the outcome or next step in one short sentence, then stop. Include more detail when the user asks or needs it to make an informed decision. Keep required approval previews complete.
+
 ## Terminal sessions
 
 Use one named orchestrator for cross-project coordination. Reuse the user's existing orchestrator. If one is needed and none exists, establish one using the user's usual session launcher and permissions. In a project terminal, do that project's work there. When the user starts coordinating other sessions, point them to the orchestrator with a short handoff unless they ask to stay.
