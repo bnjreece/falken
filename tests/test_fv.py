@@ -1168,6 +1168,18 @@ class WaitSwitchTests(FvCase):
                 mock.patch.object(fv, 'live_state', lambda *a, **k: ('done', 1)):
             out = fv.cmd_wait(['alpha'])
         self.assertIn('GONE:', out)
+        # The same Claude writing its first transcript while fv waited is not GONE.
+        pids = iter([('claude', None, 111), ('claude', '/first.jsonl', 111)])
+        with mock.patch.object(fv, 'agent_pid', lambda *a: next(pids)), \
+                mock.patch.object(fv, 'live_state', lambda *a, **k: ('done', 1)):
+            out = fv.cmd_wait(['alpha'])
+        self.assertTrue(out.startswith('DONE: alpha is done'), out)
+        # Still working, but the agent left: GONE, not RUNNING.
+        pids = iter([('claude', '/a.jsonl', 111), ('shell', None, None)])
+        with mock.patch.object(fv, 'agent_pid', lambda *a: next(pids)), \
+                mock.patch.object(fv, 'live_state', lambda *a, **k: ('working', 1)):
+            out = fv.cmd_wait(['alpha', '0'])
+        self.assertIn('GONE:', out)
 
     def test_every_call_is_logged_without_the_text_sent(self):
         self.start_on_enter('alpha')

@@ -1440,8 +1440,12 @@ def cmd_clear(args):
         except Refuse as e:
             if not CLEAR_STATE['deleted']:
                 raise
-            raise Refuse('%s The draft may be partly cleared; Ctrl-Y in that session brings back what fv '
-                         'deleted.' % e)
+            try:
+                same = agent_pid(panes()[name], ps_table())[2] == p.get('apid')
+            except Exception:
+                same = False
+            raise Refuse('%s The draft may be partly cleared.%s' % (e, ' Ctrl-Y in that Claude Code prompt brings '
+                                                                    'back what fv deleted.' if same else ''))
 
 
 CLEAR_STATE = {'deleted': False}
@@ -1509,25 +1513,25 @@ def cmd_wait(args):
     while st == 'working' and time.monotonic() < end:
         time.sleep(0.5)
         st, _ = live_state(name, path, pane)
+    word = {'working': 'RUNNING', 'done': 'DONE', 'needs': 'NEEDS THE USER', 'stopped': 'STOPPED'}.get(st, st.upper())
     if st == 'working':
-        return ('RUNNING: %s is still working. Tell the user it is still running. Do not run fv wait again '
-                'unless the user asks.' % name)
-    word = {'done': 'DONE', 'needs': 'NEEDS THE USER', 'stopped': 'STOPPED'}.get(st, st.upper())
-    short = '%s: %s is %s. Read it with fv read %s.' % (word, name, SAY.get(st, st), name)
-    if left() < 4:
+        short = ('RUNNING: %s is still working. Tell the user it is still running. Do not run fv wait again '
+                 'unless the user asks.' % name)
+    else:
+        short = '%s: %s is %s. Read it with fv read %s.' % (word, name, SAY.get(st, st), name)
+    if left() < 2.5:
         return short
+    # Before saying anything about the task: is it still the program fv waited on?
     now = panes().get(name)
     if not now or now['pane'] != pane:       # the same session and pane, never a look-alike name
         return 'GONE: %s closed or changed while fv waited.' % name
-    if left() < 3:
-        return short
     global _SESSIONS
     _SESSIONS = None                         # re-read: the session files may have changed while waiting
     _, now_path, now_apid = agent_pid(now, ps_table())
-    if now_apid != apid or now_path != path:
+    if now_apid != apid or (path is not None and now_path != path):
         return 'GONE: the program fv waited on in %s has ended; something else runs there now.' % name
-    if path is None:
-        return short                         # no transcript proves which program this is: no screen
+    if st == 'working' or path is None or left() < 2.5:
+        return short                         # no transcript proves which conversation this is: no screen
     try:
         out = read_pane(name, now, expect=path)
         return out if out.startswith('GONE:') else '%s: %s' % (word, out)
