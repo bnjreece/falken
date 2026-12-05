@@ -1157,11 +1157,17 @@ class WaitSwitchTests(FvCase):
             out = fv.cmd_wait(['alpha'])
         self.assertEqual(out, 'GONE: alpha closed or changed while fv waited.')
         # Same pane, but Claude restarted there with a new conversation: not that one's reply either.
-        paths = iter([('claude', '/old.jsonl'), ('claude', '/new.jsonl')])
-        with mock.patch.object(fv, 'agent_of', lambda *a: next(paths)), \
+        paths = iter([('claude', '/old.jsonl', 111), ('claude', '/new.jsonl', 222)])
+        with mock.patch.object(fv, 'agent_pid', lambda *a: next(paths)), \
                 mock.patch.object(fv, 'live_state', lambda *a, **k: ('done', 1)):
             out = fv.cmd_wait(['alpha'])
-        self.assertIn('GONE: the conversation fv waited on in alpha has ended', out)
+        self.assertIn('GONE: the program fv waited on in alpha has ended', out)
+        # A replacement without any transcript (a shell) is never read out.
+        pids = iter([('claude', None, 111), ('shell', None, None)])
+        with mock.patch.object(fv, 'agent_pid', lambda *a: next(pids)), \
+                mock.patch.object(fv, 'live_state', lambda *a, **k: ('done', 1)):
+            out = fv.cmd_wait(['alpha'])
+        self.assertIn('GONE:', out)
 
     def test_every_call_is_logged_without_the_text_sent(self):
         self.start_on_enter('alpha')

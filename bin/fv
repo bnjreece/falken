@@ -1118,7 +1118,10 @@ def ready(name, kind_needed=None, queue=False, typed=None, pane=None, clock=None
             raise Refuse('Not sent: someone typed in %s just now. Nothing was typed; try again.' % name)
         keys(p, 'C-e')
         time.sleep(0.15)
+        first = p.get('apid')
         p, kind, st = _ready(name, kind, queue, typed, cursor=True, pane=p['pane'])
+        if p.get('apid') != first:
+            raise Refuse('Not sent: the program in %s changed. Nothing was typed.' % name)
     return p, kind, st
 
 
@@ -1430,48 +1433,63 @@ def cmd_clear(args):
 
         check()
         look()                               # no key at all before the screen shows the prompt box
+        CLEAR_STATE['deleted'] = False
         keys(p, 'C-e')                       # end of line first, so spaces after the cursor count
-        said, cut, last, want, edited = None, False, None, None, False
-        for _ in range(80):
-            if left() < 3:
-                break
-            # The key fv just pressed must show in the box before the next one, and a Down must have
-            # moved the cursor exactly one row: two Downs from one row could reach the prompt history.
-            for _ in range(10):
-                rows, where, above, idxs, below, sig = look()
-                if last is None or (sig != last and (want is None or above + where[1] - idxs[0] == want)):
-                    time.sleep(0.15)         # and it holds still: a repaint still on its way would move it
-                    if look()[5] == sig:
-                        break
-                time.sleep(0.1)
-            else:
-                raise Refuse('Not cleared: %s did not show fv\'s last key as expected, so fv stopped. Look with '
-                             'fv read %s --screen.' % (name, name))
-            text = ' '.join(r for r in box_rows(rows, idxs, 'claude', first=not above) if r)
-            if said is None:
-                said, cut = text, bool(above or below)
-            if not text and not above and not below and len(idxs) == 1 and where == (2, idxs[0]):
-                time.sleep(0.3)              # a key still on its way would change this
-                if look()[5] != sig:
-                    last = want = None
-                    continue
-                if said:
-                    return ('CLEARED: the draft in %s. It said: "%s"%s. Pressing Ctrl-Y in that session brings it '
-                            'back.' % (name, clip(said, 300, 'fv read %s --screen' % name),
-                                       ' (only part of a long draft was on screen)' if cut else ''))
-                return ('CLEARED: blank space from the prompt box in %s. fv send can type there.' % name if edited
-                        else 'EMPTY: there is no draft in %s. fv send can type there.' % name)
-            last, edited = sig, True
-            check()                          # right before the keys: nobody typed, same program
+        try:
+            return _clear_loop(name, p, check, look)
+        except Refuse as e:
+            if not CLEAR_STATE['deleted']:
+                raise
+            raise Refuse('%s The draft may be partly cleared; Ctrl-Y in that session brings back what fv '
+                         'deleted.' % e)
+
+
+CLEAR_STATE = {'deleted': False}
+
+
+def _clear_loop(name, p, check, look):
+    said, cut, last, want, edited = None, False, None, None, False
+    for _ in range(80):
+        if left() < 3:
+            break
+        # The key fv just pressed must show in the box before the next one, and a Down must have
+        # moved the cursor exactly one row: two Downs from one row could reach the prompt history.
+        for _ in range(10):
+            rows, where, above, idxs, below, sig = look()
+            if last is None or (sig != last and (want is None or above + where[1] - idxs[0] == want)):
+                time.sleep(0.15)         # and it holds still: a repaint still on its way would move it
+                if look()[5] == sig:
+                    break
+            time.sleep(0.1)
+        else:
+            raise Refuse('Not cleared: %s did not show fv\'s last key as expected, so fv stopped. Look with '
+                         'fv read %s --screen.' % (name, name))
+        text = ' '.join(r for r in box_rows(rows, idxs, 'claude', first=not above) if r)
+        if said is None:
+            said, cut = text, bool(above or below)
+        if not text and not above and not below and len(idxs) == 1 and where == (2, idxs[0]):
+            time.sleep(0.3)              # a key still on its way would change this
             if look()[5] != sig:
-                raise Refuse('Not cleared: the prompt box of %s changed while fv was clearing it; fv stopped. '
-                             'Look with fv read %s --screen.' % (name, name))
-            if where[1] != idxs[-1] or below:
-                want = above + where[1] - idxs[0] + 1
-                keys(p, 'Down')
-            else:
-                want = None
-                keys(p, 'C-e', 'C-u')
+                last = want = None
+                continue
+            if said:
+                return ('CLEARED: the draft in %s. It said: "%s"%s. Pressing Ctrl-Y in that session brings it '
+                        'back.' % (name, clip(said, 300, 'fv read %s --screen' % name),
+                                   ' (only part of a long draft was on screen)' if cut else ''))
+            return ('CLEARED: blank space from the prompt box in %s. fv send can type there.' % name if edited
+                    else 'EMPTY: there is no draft in %s. fv send can type there.' % name)
+        last, edited = sig, True
+        check()                          # right before the keys: nobody typed, same program
+        if look()[5] != sig:
+            raise Refuse('Not cleared: the prompt box of %s changed while fv was clearing it; fv stopped. '
+                         'Look with fv read %s --screen.' % (name, name))
+        if where[1] != idxs[-1] or below:
+            want = above + where[1] - idxs[0] + 1
+            keys(p, 'Down')
+        else:
+            want = None
+            CLEAR_STATE['deleted'] = True
+            keys(p, 'C-e', 'C-u')
     raise Refuse('Not cleared: fv could not clear all of the draft in %s in time. Check with fv read %s --screen.'
                  % (name, name))
 
@@ -1483,7 +1501,7 @@ def cmd_wait(args):
         args = args[:-1]
     ps = panes()
     name = resolve(' '.join(args), list(ps), strict=False)
-    _, path = agent_of(ps[name], ps_table())
+    _, path, apid = agent_pid(ps[name], ps_table())
     pane = ps[name]['pane']
     secs = max(0, min(secs, int(left() - 5)))   # keep time to fetch the reply
     end = time.monotonic() + secs
@@ -1503,6 +1521,13 @@ def cmd_wait(args):
         return 'GONE: %s closed or changed while fv waited.' % name
     if left() < 3:
         return short
+    global _SESSIONS
+    _SESSIONS = None                         # re-read: the session files may have changed while waiting
+    _, now_path, now_apid = agent_pid(now, ps_table())
+    if now_apid != apid or now_path != path:
+        return 'GONE: the program fv waited on in %s has ended; something else runs there now.' % name
+    if path is None:
+        return short                         # no transcript proves which program this is: no screen
     try:
         out = read_pane(name, now, expect=path)
         return out if out.startswith('GONE:') else '%s: %s' % (word, out)
