@@ -436,6 +436,10 @@ class StatusReadTests(FvCase):
             rc, out = self.fv('send', name, 'more')
             self.assertIn('%s is busy' % name, out)
             self.assertEqual(self.typed(name, wait=0.3), '', state)
+            rc, out = self.fv('send', '--queue', name, 'more')
+            self.assertEqual(rc, 0, out)
+            self.assertTrue(out.startswith('QUEUED:'), (state, out))
+            self.assertEqual(self.typed(name), 'more\n', state)
 
     def test_stale_needs_reads_as_idle(self):
         self.set_state('gamma', 'needs', age=9 * 3600)

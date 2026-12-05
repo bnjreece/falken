@@ -1289,8 +1289,15 @@ def cmd_send(args):
             raise Refuse('%s The text was typed into %s but Enter was not pressed; check its screen.' % (e, name))
         # The board can say working after a turn ended without a hook (an Esc interrupt): only a
         # turn shown running before typing, and still working now, means the text waits in line.
-        if running and st == 'stopped' and interrupted_at(p2['transcript'], began) is None:
-            st = 'working'                   # only the old interrupt the screen already overruled
+        if running and st != 'working':
+            # The screen showed a turn running before typing (typing hides that footer). Unless the
+            # board was written since or a new interrupt came in, that turn is still running.
+            try:
+                same_board = os.path.getmtime(os.path.join(BOARD, name)) == before
+            except OSError:
+                same_board = False
+            if same_board and st != 'needs' and interrupted_at(p2['transcript'], began) is None:
+                st = 'working'
         running = running and st == 'working'
         keys(p, 'Enter')
     if running:
