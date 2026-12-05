@@ -69,6 +69,7 @@ while IFS= read -r -n1 -d '' ch; do
     [ -f "$t" ] && printf '{"type":"user","timestamp":"%s","message":{"role":"user","content":"[Request interrupted by user]"}}\n' \
       "$(date -u +%Y-%m-%dT%H:%M:%S.999Z)" >> "$t"
   elif [ "$ch" = $'\x05' ]; then home=0                 # Ctrl-E: end of line
+  elif [ "$ch" = $'\x15' ]; then buf=''; home=0          # Ctrl-U: delete to the start of the line
   elif [ "$ch" = $'\x7f' ]; then buf=${buf%?}
   else buf+=$ch; fi
   draw
@@ -141,6 +142,8 @@ while True:
                 buf = buf.replace('keep', 'wipe')
         elif ch == '\x05':
             cur = -1
+        elif ch == '\x15':
+            buf, cur, top = '', -1, 0
         elif ch == '\x7f':
             buf = buf[:-1]
         else:
@@ -972,6 +975,42 @@ class SendTests(FvCase):
         self.assertIn('could not read back all of the long text', out)
         self.assertIn('Enter was not pressed', out)
         self.assertEqual(self.typed('swap', wait=0.5), '')
+
+    def test_clear_deletes_a_draft_and_says_what_it_was(self):
+        self.new('delta', 'draft', 'claude')
+        rc, out = self.fv('send', 'delta', 'hello')
+        self.assertIn('fv clear delta deletes it', out)
+        rc, out = self.fv('clear', 'delta')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('Cleared the draft in delta. It said: "half typed"', out)
+        self.assertIn('Ctrl-Y', out)
+        rc, out = self.fv('clear', 'delta')
+        self.assertIn('There is no draft in delta', out)
+        self.start_on_enter('delta')
+        rc, out = self.fv('send', 'delta', 'hello')
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.typed('delta'), 'hello\n')
+
+    def test_clear_empties_a_long_scrolled_draft(self):
+        self.new('long', 'scroll', 'claude')
+        self.tmux('send-keys', '-t', '=long:', '-l', ' '.join('Draft sentence number %d.' % i for i in range(1, 16)))
+        time.sleep(0.5)
+        rc, out = self.fv('clear', 'long')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('Cleared the draft in long', out)
+        self.assertIn('only part of a long draft', out)
+        self.assertIn('There is no draft', self.fv('clear', 'long')[1])
+
+    def test_clear_refuses_questions_menus_shells_and_loose_names(self):
+        self.new('delta', 'draft', 'claude', state='needs')
+        self.assertIn('waiting on a question', self.fv('clear', 'delta')[1])
+        self.new('menu', 'menu', 'claude')
+        self.assertIn('not on screen', self.fv('clear', 'menu')[1])
+        self.assertIn('Not cleared:', self.fv('clear', 'gamma')[1])
+        self.assertIn('No session called', self.fv('clear', 'delt')[1])
+        self.assertIn('Usage: fv clear NAME', self.fv('clear')[1])
+        self.set_state('delta', 'done')
+        self.assertIn('half typed', self.tmux('capture-pane', '-p', '-t', '=delta:'))   # untouched
 
     def test_stop_refuses_unless_a_turn_is_running(self):
         rc, out = self.fv('stop', 'alpha')                      # board says done

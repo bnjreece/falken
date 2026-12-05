@@ -1135,6 +1135,9 @@ def _ready(name, kind_needed, queue, typed, cursor=None, pane=None):
     why = screen_problem(rows, kind, typed=typed, width=p['width'])
     if not why and (cursor or typed is not None):
         why = cursor_problem(rows, where, typed)
+    if why == DRAFT:
+        raise Refuse('Not sent: in %s, %s. Look with fv read %s --screen; if the user wants it gone, '
+                     'fv clear %s deletes it.' % (name, why, name, name))
     if why:
         raise Refuse('Not sent: in %s, %s. Look with fv read %s --screen and deal with it there first.'
                      % (name, why, name))
@@ -1322,6 +1325,68 @@ def cmd_stop(args):
             % (name, name))
 
 
+def cmd_clear(args):
+    """Delete the unsent draft in NAME's Claude Code prompt box, when the user asks, so fv send can
+    type there. Only Ctrl-E (end of line), Ctrl-U (delete to the start of the line, or join an empty
+    line to the one above) and Down go in; Down only while the cursor is not on the draft's last row,
+    where it could reach the prompt history. Says what the draft said: Ctrl-Y brings it back."""
+    if len(args) != 1:
+        raise Refuse('Usage: fv clear NAME (the exact session name).')
+    name = resolve(args[0], list(panes()), strict=True)
+    os.makedirs(FALKEN_DIR, mode=0o700, exist_ok=True)
+    with open(LOCK_FILE, 'a') as lock:
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if left() < 12:
+                    raise Refuse('Not cleared: an fv send is still running. Try again in a moment.')
+                time.sleep(0.25)
+        try:
+            p, _ = _owned(name)
+        except Refuse as e:
+            raise Refuse(str(e).replace('Not sent:', 'Not cleared:', 1))
+        if board_raw(name)[0] == 'needs':
+            raise Refuse('Not cleared: %s is waiting on a question or approval. Look with fv read %s --screen '
+                         'and answer it there.' % (name, name))
+        clock = typing_clock(p)
+        if clock is None or time.time() - clock < 2:
+            raise Refuse('Not cleared: someone is typing in %s right now (or tmux could not say).' % name)
+        said, cut = None, False
+        for _ in range(80):
+            if left() < 3:
+                break
+            rows, where = snapshot(p['pane'])
+            flat = [plain(r) for r in rows] if rows else []
+            view = box_window(flat)
+            if not view or where is None:
+                raise Refuse('Not cleared: the prompt box of %s is not on screen (a menu, picker or editor may '
+                             'be open). Look with fv read %s --screen.' % (name, name))
+            above, idxs, below = view
+            rest = '\n'.join(r for i, r in enumerate(flat) if i not in idxs)
+            if MENU.search(rest) or DIALOG.search(rest) or where[1] not in idxs:
+                raise Refuse('Not cleared: %s shows a question or its cursor left the prompt box. Look with '
+                             'fv read %s --screen.' % (name, name))
+            if typing_clock(p) != clock:
+                raise Refuse('Not cleared: someone typed in %s meanwhile; fv stopped.' % name)
+            text = ' '.join(r for r in box_rows(rows, idxs, 'claude', first=not above) if r)
+            if said is None:
+                said, cut = text, bool(above or below)
+            if not text and not above and not below and len(idxs) == 1 and where == (2, idxs[0]):
+                if not said:
+                    return 'There is no draft in %s. fv send can type there.' % name
+                return ('Cleared the draft in %s. It said: "%s"%s. Pressing Ctrl-Y in that session brings it back.'
+                        % (name, clip(said, 300, 'fv read %s --screen' % name),
+                           ' (only part of a long draft was on screen)' if cut else ''))
+            if where[1] != idxs[-1] or below:
+                keys(p, 'Down')
+            else:
+                keys(p, 'C-e', 'C-u')
+            time.sleep(0.15)
+    return 'fv could not clear all of the draft in %s. Check with fv read %s --screen.' % (name, name)
+
+
 def cmd_wait(args):
     secs = WAIT_MAX
     if len(args) > 1 and args[-1].isdigit():
@@ -1364,6 +1429,8 @@ HELP = """fv - Falken sessions for voice agents. Commands:
                          for, and add --slash.
   fv stop NAME           interrupt what the Claude Code agent in NAME is doing (like Esc); the session
                          stays open. Use the exact session name. Only when the user asks to stop it.
+  fv clear NAME          delete the unsent draft in NAME's prompt box so fv send can type (it says what
+                         the draft said). Only when the user asks to clear it.
   fv wait NAME           wait up to 25 s for NAME to finish
   fv switch NAME         show NAME on the phone screen
 Rules: talk to a coding agent with fv send, not by typing on the screen. After sending, run fv wait then
@@ -1378,7 +1445,7 @@ def main(argv):
         print(e)                            # fixed text: nothing from a session
         return 1
     cmds = {'status': cmd_status, 'read': cmd_read, 'send': cmd_send, 'wait': cmd_wait, 'switch': cmd_switch,
-            'stop': cmd_stop}
+            'stop': cmd_stop, 'clear': cmd_clear}
     if not argv or argv[0] in ('help', '-h', '--help'):
         out, rc = HELP, 0
     elif argv[0] not in cmds:
