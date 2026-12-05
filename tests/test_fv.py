@@ -332,8 +332,9 @@ class StatusReadTests(FvCase):
         self.assertIn('3 sessions.', lines[0])
         self.assertIn('Needs you: gamma.', lines[0])
         self.assertTrue(lines[1].startswith('gamma - needs you for 5m'))
-        self.assertTrue(lines[2].startswith('beta - working'))
-        self.assertIn(' - codex', lines[2])
+        beta = next(line for line in lines if line.startswith('beta - '))
+        self.assertIn('in an unknown state - codex', beta)
+        self.assertIn('history', beta)
         alpha = [l for l in lines if l.startswith('alpha')][0]
         self.assertIn('claude', alpha)
         self.assertIn('topic: Fix the login bug', alpha)
@@ -720,7 +721,8 @@ class SendTests(FvCase):
         self.new('eps', None, None, cmd="bash -c 'exec -a codex sleep 60 | cat > \"$HOME/typed-eps\"'")
         rc, out = self.fv('send', 'eps', 'hi')
         self.assertEqual(rc, 1, out)
-        self.assertIn('fv never types into a shell', out)
+        self.assertIn('cannot verify which program owns the foreground', out)
+        self.assertEqual(self.typed('eps', wait=0.5), '')
 
     def test_options_go_before_the_name_and_the_text_is_verbatim(self):
         self.start_on_enter('alpha')
@@ -754,13 +756,12 @@ class SendTests(FvCase):
         self.assertIn('never ended. Nothing was typed.', out)
         self.assertEqual(self.typed('alpha', wait=0.5), '')
 
-    def test_only_claude_code_is_typed_into(self):
+    def test_unverified_codex_and_copilot_receive_no_input(self):
         self.new('eps', 'blank', 'copilot')
         for name, kind in (('beta', 'codex'), ('eps', 'copilot')):
             rc, out = self.fv('send', name, 'hi')
             self.assertEqual(rc, 1)
-            self.assertIn('fv types only into Claude Code for now', out)
-            self.assertIn('(%s)' % kind, out)
+            self.assertIn('native Codex executable' if kind == 'codex' else '(copilot)', out)
         self.assertEqual(self.typed('beta', wait=0.5), '')
 
     def test_long_stdin_is_refused_not_cut(self):
@@ -1138,8 +1139,8 @@ class SendTests(FvCase):
         self.assertIn('No session called', out)
         self.set_state('beta', 'working')
         rc, out = self.fv('stop', 'beta')
-        self.assertIn('Not stopped:', out)
-        self.assertIn('Claude Code', out)
+        self.assertEqual(rc, 1)
+        self.assertIn('Not stopped: use the Codex terminal', out)
         self.new('fake', 'busy', 'claude', cmd='exec -a claude bash "$HOME/agent" busy claude "$HOME/typed-fake"',
                  state='working')
         rc, out = self.fv('stop', 'fake')
@@ -1246,18 +1247,23 @@ class WaitSwitchTests(FvCase):
         self.assertIn('No phone connection to switch', out)
 
     def test_switch_moves_the_remote_client(self):
-        if not shutil.which('script'):
-            self.skipTest('script(1) not available')
-        p = subprocess.Popen(['script', '-q', '/dev/null', 'tmux', '-f', '/dev/null', 'attach', '-t', '=alpha'],
-                             env=self.env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL)
+        # Give the private tmux client its own terminal even under background SSH or CI.
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        try:
+            p = subprocess.Popen(['tmux', '-f', '/dev/null', 'attach', '-t', '=alpha'],
+                                 env=dict(self.env, TERM='xterm-256color'), stdin=slave, stdout=slave, stderr=slave)
+        finally:
+            os.close(slave)
+        self.addCleanup(p.wait, 5)
         self.addCleanup(p.kill)
         for _ in range(50):
             if self.tmux('list-clients', '-F', '#{client_name}').strip():
                 break
+            self.assertIsNone(p.poll(), 'test tmux client exited before attaching')
             time.sleep(0.1)
         else:
-            self.skipTest('could not attach a test client')
+            self.fail('test tmux client did not attach')
         fv = self.in_process()
         fv.remote = lambda pid, table: False                                  # a local client is not the phone
         with self.assertRaises(fv.Refuse):
@@ -1271,6 +1277,440 @@ class WaitSwitchTests(FvCase):
 class UnitTests(unittest.TestCase):
     def setUp(self):
         self.fv = load_fv()
+
+    def assert_latest_read(self, prompt, reply, previous_reply):
+        short = self.fv.cmd_read(['dev'])
+        self.assertIn('Last prompt: ' + prompt, short.splitlines())
+        self.assertIn(reply[:30], short)
+        self.assertNotIn(reply[-30:], short)
+        self.assertIn('fv read dev --full', short)
+        full = self.fv.cmd_read(['dev', '--full'])
+        self.assertIn('Last prompt: ' + prompt, full.splitlines())
+        self.assertTrue(full.endswith(reply))
+        for output in (short, full):
+            self.assertNotIn(previous_reply, output)
+
+    def assert_wrapped_read_and_status(self):
+        self.assertIn('dev is wrapped', self.fv.cmd_read(['dev']))
+        self.assertIn('dev - wrapped', self.fv.cmd_status([]))
+
+    def test_claude_read_shows_latest_turn_and_expands_long_reply(self):
+        fv = self.fv
+        prompt = 'use the new file'
+        reply = 'keyboard reply ' * 160 + 'keyboard ending'
+        previous = 'reply to the old prompt'
+        c = Chain()
+        with tempfile.TemporaryDirectory() as home:
+            path = Path(home) / 'session.jsonl'
+            records = [c('user', 'old prompt'), c('assistant', say(previous)),
+                       c('user', prompt), c('assistant', say(reply))]
+            path.write_text('\n'.join(records) + '\n')
+            with mock.patch.object(fv, 'panes', return_value={'dev': {'pane': '%1'}}), \
+                    mock.patch.object(fv, 'ps_table', return_value={}), \
+                    mock.patch.object(fv, 'agent_pid', return_value=('claude', str(path), 10)), \
+                    mock.patch.object(fv, 'board_raw', return_value=('wrapped', 0)) as board, \
+                    mock.patch.object(fv, 'phone_client', return_value=(None, None)), \
+                    mock.patch.object(fv, 'viewport', return_value=[]):
+                self.assert_latest_read(prompt, reply, previous)
+                self.assert_wrapped_read_and_status()
+                board.return_value = ('done', 0)
+                short = fv.cmd_wait(['dev', '0'])
+                self.assertTrue(short.startswith('DONE:'))
+                self.assertIn(reply[:30], short)
+                self.assertNotIn('keyboard ending', short)
+                self.assertTrue(fv.cmd_wait(['dev', '--full', '0']).endswith(reply))
+
+    def test_codex_read_and_status_use_native_sources_without_capturing(self):
+        fv = self.fv
+        pane = {'pane': '%1', 'pid': 10}
+        with mock.patch.object(fv, 'panes', return_value={'dev': pane}), \
+                mock.patch.object(fv, 'ps_table', return_value={}), \
+                mock.patch.object(fv, 'phone_client', return_value=(None, None)), \
+                mock.patch.object(fv, 'agent_pid') as agent, \
+                mock.patch.object(fv, 'codex_history') as history, \
+                mock.patch.object(fv, 'codex_pending') as pending, \
+                mock.patch.object(fv, 'board_raw', return_value=('working', 0)), \
+                mock.patch.object(fv, 'viewport', side_effect=AssertionError('viewport captured')), \
+                mock.patch.object(fv, 'screen', side_effect=AssertionError('screen captured')):
+            agent.return_value = ('codex', 'rollout-example.jsonl', 10)
+            reply = 'long reply ' * 180 + 'ending'
+            for status, queued, state in [('completed', False, 'done'), ('completed', True, 'working'),
+                                          ('inProgress', False, 'working'), ('interrupted', False, 'stopped'),
+                                          ('failed', False, 'failed')]:
+                with self.subTest(status=status, queued=queued):
+                    history.return_value = ('turn', status, 'prompt about tests', reply)
+                    pending.return_value = queued
+                    self.assertIn('dev - ' + state, fv.cmd_status([]))
+                    short = fv.cmd_read(['dev'])
+                    self.assertIn('prompt about tests', short)
+                    self.assertIn('fv read dev --full', short)
+                    self.assertNotIn('ending', short)
+                    self.assertIn(reply, fv.cmd_read(['dev', '--full']))
+
+            for path in [None, 'rollout-example.jsonl']:
+                with self.subTest(path=path):
+                    agent.return_value = ('codex', path, 10)
+                    history.return_value = None
+                    pending.return_value = False
+                    for out in [fv.cmd_read(['dev']), fv.cmd_read(['dev', '--full']), fv.cmd_status([])]:
+                        self.assertIn('history', out)
+                        self.assertIn('fv read dev', out)
+                        self.assertNotIn('dev is done', out)
+
+    def test_codex_needs_user_input_without_screen_capture(self):
+        fv = self.fv
+        with tempfile.TemporaryDirectory() as board, mock.patch.object(fv, 'BOARD', board), \
+                mock.patch.object(fv, 'panes', return_value={'dev': {'pane': '%1', 'pid': 10}}), \
+                mock.patch.object(fv, 'agent_pid', return_value=('codex', 'rollout-example.jsonl', 10)), \
+                mock.patch.object(fv, 'ps_table', return_value={}), \
+                mock.patch.object(fv, 'phone_client', return_value=(None, None)), \
+                mock.patch.object(fv, 'codex_pending') as pending, \
+                mock.patch.object(fv, 'codex_history') as history, \
+                mock.patch.object(fv, 'viewport', side_effect=AssertionError('viewport captured')), \
+                mock.patch.object(fv, 'screen', side_effect=AssertionError('screen captured')):
+            (Path(board) / 'dev').write_text('needs\n')
+            for turn_state, queued in [('inProgress', False), ('in_progress', True)]:
+                with self.subTest(turn_state=turn_state, queued=queued):
+                    pending.return_value = queued
+                    history.return_value = ('turn', turn_state, 'pick a file', '')
+                    self.assertIn('dev needs you.', fv.cmd_read(['dev']))
+                    status = fv.cmd_status([])
+                    self.assertIn('Needs you: dev.', status)
+                    self.assertIn('dev - needs you - codex', status)
+            pending.return_value = False
+            history.return_value = ('turn', 'completed', 'pick a file', 'saved reply')
+            self.assertIn('dev needs you.', fv.cmd_read(['dev']))
+            self.assertIn('saved reply', fv.cmd_read(['dev']))
+            self.assertIn('Needs you: dev.', fv.cmd_status([]))
+            stale = time.time() - fv.STALE_NEEDS - 60
+            os.utime(Path(board) / 'dev', (stale, stale))
+            self.assertIn('dev is done.', fv.cmd_read(['dev']))
+            self.assertNotIn('Needs you: dev.', fv.cmd_status([]))
+            (Path(board) / 'dev').write_text('done\n')
+            self.assertIn('dev is done.', fv.cmd_read(['dev']))
+
+    def test_native_reads_select_the_named_session_in_a_mixed_fleet(self):
+        fv = self.fv
+        panes = {name: {'pane': pane, 'pid': pid} for name, pane, pid in
+                 [('frontend', '%1', 10), ('backend', '%2', 20), ('docs', '%3', 30)]}
+        def identify(pane, table):
+            if pane['pid'] == 30:
+                return 'claude', 'doc-history', 30
+            return 'codex', 'thread-' + str(pane['pid']), pane['pid']
+        def history(path):
+            return ('turn', 'completed', 'question', 'answer for ' + path)
+
+        with mock.patch.object(fv, 'panes', return_value=panes), \
+                mock.patch.object(fv, 'agent_pid', side_effect=identify), \
+                mock.patch.object(fv, 'ps_table', return_value={}), \
+                mock.patch.object(fv, 'phone_client', return_value=(None, None)), \
+                mock.patch.object(fv, 'codex_history', side_effect=history), \
+                mock.patch.object(fv, 'codex_pending', return_value=False), \
+                mock.patch.object(fv, 'board_state', return_value=('done', 0)), \
+                mock.patch.object(fv, 'viewport', return_value=[]) as viewport, \
+                mock.patch.object(fv, 'last_turn', return_value=('docs', 'q', 'docs reply', True, 'docs reply', '', False)):
+            rows = fv.cmd_status([]).splitlines()
+            for name, number in [('frontend', '10'), ('backend', '20')]:
+                row = next(r for r in rows if r.startswith(name + ' -'))
+                self.assertIn('answer for thread-' + number, row)
+                self.assertIn('answer for thread-' + number, fv.cmd_read([name]))
+            viewport.assert_called_once_with('%3')
+            self.assertIn('Reply:\ndocs reply', fv.cmd_read(['docs']))
+
+    def test_voice_diagnostics_show_an_unfinished_ssh_call_without_its_input(self):
+        with tempfile.TemporaryDirectory() as home:
+            root = Path(home)
+            (root / '.falken').mkdir()
+            (root / '.falken/fv-blocked-words').touch()
+            helper = root / 'tmux'
+            helper.write_text('#!' + sys.executable + '\n' + """
+import os, time
+from pathlib import Path
+root = Path(os.environ['HOME'])
+(root / 'started').touch()
+while not (root / 'release').exists():
+    time.sleep(.02)
+""")
+            helper.chmod(0o700)
+            env = dict(os.environ, HOME=home, PATH=home + os.pathsep + os.environ['PATH'])
+            cmd = [sys.executable, str(FV)]
+            p = subprocess.Popen(cmd + ['send', 'private-target', 'private prompt'], env=env,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                end = time.monotonic() + 3
+                while not (root / 'started').exists():
+                    self.assertLess(time.monotonic(), end, 'fixture did not reach tmux')
+                    time.sleep(.02)
+                report = subprocess.check_output(cmd + ['logs'], env=env, text=True)
+                self.assertIn('start send - ', report)
+                self.assertIn('list-panes send - ', report)
+                self.assertNotIn('end=', report)
+                self.assertNotIn('private', report)
+                call_ids = {line.split()[1] for line in report.splitlines()}
+                self.assertEqual(len(call_ids), 1)
+            finally:
+                (root / 'release').touch()
+                p.communicate(timeout=6)
+            self.assertEqual(p.returncode, 1)
+            report = subprocess.check_output(cmd + ['logs'], env=env, text=True)
+            self.assertIn('end=refused send - ', report)
+            self.assertNotIn('private', report)
+            self.assertEqual((root / '.falken/fv.log').stat().st_mode & 0o777, 0o600)
+
+    def test_codex_explicit_screen_captures_only_the_requested_pane(self):
+        fv = self.fv
+        with mock.patch.object(fv, 'panes', return_value={'dev': {'pane': '%1', 'pid': 10}}), \
+                mock.patch.object(fv, 'ps_table', return_value={}), \
+                mock.patch.object(fv, 'agent_pid', return_value=('codex', None, 10)), \
+                mock.patch.object(fv, 'viewport', side_effect=AssertionError('implicit capture')), \
+                mock.patch.object(fv, 'screen', return_value='visible text') as screen:
+            self.assertIn('visible text', fv.cmd_read(['dev', '--screen']))
+            screen.assert_called_once_with('%1')
+
+    def test_unverified_codex_read_does_not_fall_back_to_a_shell_screen(self):
+        fv = self.fv
+        pane = {'pane': '%1', 'pid': 10, 'command': 'codex'}
+        with mock.patch.object(fv, 'panes', return_value={'dev': pane}), \
+                mock.patch.object(fv, 'ps_table', return_value={}), \
+                mock.patch.object(fv, 'agent_pid', return_value=('shell', None, None)), \
+                mock.patch.object(fv, 'viewport', side_effect=AssertionError('implicit capture')), \
+                mock.patch.object(fv, 'screen', side_effect=AssertionError('implicit capture')):
+            self.assertIn('history', fv.cmd_read(['dev']))
+
+    def test_ambiguous_codex_launcher_never_triggers_default_capture(self):
+        fv = self.fv
+        pane = {'pane': '%1', 'pid': 10, 'tty': 'ttys001', 'command': 'node'}
+        table = {10: (1, 'node /example/bin/codex.js', 10, 10, 'ttys001'),
+                 20: (10, '/example/vendor/codex', 10, 10, 'ttys001')}
+        with mock.patch.object(fv, 'panes', return_value={'dev': pane}), \
+                mock.patch.object(fv, 'claude_sessions', return_value=[]), \
+                mock.patch.object(fv, 'phone_client', return_value=(None, None)), \
+                mock.patch.object(fv, 'viewport', side_effect=AssertionError('implicit capture')), \
+                mock.patch.object(fv, 'screen', side_effect=AssertionError('implicit capture')):
+            self.assertIsNone(fv.agent_pid(pane, table)[2])
+            for visible_table in (table, {10: table[10]}, {}, {10: (1, 'zsh', 10, 20, 'ttys001')}):
+                with mock.patch.object(fv, 'ps_table', return_value=visible_table):
+                    for hint in ('node', 'zsh'):
+                        with self.subTest(hint=hint, process_table_visible=bool(visible_table)):
+                            pane['command'] = hint
+                            self.assertIn('Check the session', fv.cmd_read(['dev']))
+                            self.assertIn('Check the session', fv.cmd_status([]))
+
+    def test_codex_queue_requires_one_writer_in_the_selected_home(self):
+        root = '/tmp/codex-home'
+        thread = '11111111-1111-4111-8111-111111111111'
+        other = '22222222-2222-4222-8222-222222222222'
+        def writer(t):
+            return 'n' + root + '/thread-writer-locks/' + t + '.lock'
+        self.assertEqual(self.fv.codex_writer(writer(thread), root), thread)
+        self.assertIsNone(self.fv.codex_writer(writer(thread) + '\n' + writer(other), root))
+        self.assertIsNone(self.fv.codex_writer(writer(thread), '/tmp/different'))
+        self.assertIsNone(self.fv.codex_writer(writer('../bad'), root))
+
+    def test_codex_writer_requires_a_verified_family(self):
+        main, child, leaf = [str(self.fv.uuid.UUID(int=i)) for i in (1, 2, 3)]
+        with tempfile.TemporaryDirectory() as home:
+            root = Path(home)
+            sessions = root / 'sessions'
+            sessions.mkdir()
+            files = []
+            for thread in (leaf, child, main):
+                files.extend(['n' + str(root / 'thread-writer-locks' / (thread + '.lock')),
+                              'n' + str(sessions / ('rollout-' + thread + '.jsonl'))])
+
+            def metadata(thread, source, parent=None):
+                payload = {'id': thread, 'thread_source': source,
+                           'source': 'cli' if source == 'user' else 'subagent'}
+                if parent:
+                    payload['parent_thread_id'] = parent
+                path = sessions / ('rollout-' + thread + '.jsonl')
+                path.write_text(json.dumps({'type': 'session_meta', 'payload': payload}) + '\n')
+
+            def writer():
+                return self.fv.codex_writer('\n'.join(files), home)
+
+            metadata(main, 'user')
+            metadata(child, 'subagent', main)
+            self.assertIsNone(writer())  # missing rollout
+            metadata(leaf, 'subagent', child)
+            self.assertEqual(writer(), main)
+            for source, parent in [('user', None), ('unknown', main), ('subagent', 'missing'),
+                                   ('subagent', leaf)]:
+                with self.subTest(source=source, parent=parent):
+                    metadata(child, source, parent)
+                    self.assertIsNone(writer())
+
+    def test_codex_wait_refuses_an_unidentified_thread(self):
+        fv = self.fv
+        with mock.patch.object(fv, 'panes', return_value={'dev': {'pane': '%1'}}), \
+                mock.patch.object(fv, 'ps_table', return_value={}), \
+                mock.patch.object(fv, 'agent_pid', return_value=('codex', None, 10)), \
+                mock.patch.object(fv, 'live_state', return_value=('done', 0)):
+            self.assertTrue(fv.cmd_wait(['dev', '0']).startswith('UNSURE:'))
+
+    def test_codex_wait_detects_replaced_receipt(self):
+        fv = self.fv
+        receipt = mock.Mock()
+        receipt.read_text.side_effect = ['11111111-1111-4111-8111-111111111111',
+                                         '22222222-2222-4222-8222-222222222222']
+        with mock.patch.object(fv, 'codex_receipt', return_value=receipt), \
+                mock.patch.object(fv, 'codex_history', return_value=None), \
+                mock.patch.object(fv, 'codex_pending', return_value=True), \
+                mock.patch.object(fv, 'board_raw', return_value=('working', 1)), \
+                mock.patch.object(fv, 'panes', return_value={'dev': {'pane': '%1'}}), \
+                mock.patch.object(fv, 'ps_table', return_value={}), \
+                mock.patch.object(fv, 'agent_pid', return_value=('codex', 'path', 10)):
+            self.assertIn('newer voice prompt', fv.codex_wait('dev', '%1', 10, 'path', 0))
+
+    def test_codex_wait_matches_secondary_user_item_and_expands_original_reply(self):
+        fv = self.fv
+        thread, phone, keyboard = [str(fv.uuid.UUID(int=i)) for i in (1, 2, 3)]
+        path = 'rollout-' + thread + '.jsonl'
+        phone_reply = 'phone reply ' * 160 + 'phone ending'
+        keyboard_reply = 'keyboard reply ' * 160 + 'keyboard ending'
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, CODEX_HOME=home), \
+                mock.patch.object(fv, 'FALKEN_DIR', home):
+            db = fv.sqlite3.connect(str(Path(home) / 'thread_history_1.sqlite'))
+            with db:
+                db.execute('CREATE TABLE thread_turns(thread_id,turn_id,status,first_user_item_id,'
+                           'final_agent_item_id,rollout_ordinal)')
+                db.execute('CREATE TABLE thread_items(thread_id,turn_id,item_id,item_type,item_json,rollout_ordinal)')
+                for order, (client, reply) in enumerate([(phone, phone_reply), (keyboard, keyboard_reply)]):
+                    db.execute('INSERT INTO thread_turns VALUES(?,?,?,?,?,?)',
+                               (thread, client, 'completed', 'first', 'answer', order))
+                    first = {'type': 'userMessage', 'content': say('earlier input')}
+                    user = {'type': 'userMessage', 'clientId': client, 'content': say('continue')}
+                    agent = {'type': 'agentMessage', 'text': reply}
+                    steer = {'type': 'userMessage', 'content': say('use the new file')}
+                    # Insert out of rollout order. The voice receipt belongs to the middle user item.
+                    for offset, key, obj in [(3, 'steer', steer), (4, 'answer', agent),
+                                             (2, 'second', user), (1, 'first', first)]:
+                        db.execute('INSERT INTO thread_items VALUES(?,?,?,?,?,?)',
+                                   (thread, client, key, obj['type'], json.dumps(obj), 10 * order + offset))
+            db.close()
+            self.assertEqual(fv.codex_history(path)[2:], ('use the new file', keyboard_reply))
+            self.assertIsNone(fv.codex_history(path, 'missing'))
+            self.assertEqual(fv.codex_history(path, phone)[2:], ('continue', phone_reply))
+            fv.codex_receipt(path).write_text(phone)
+            with mock.patch.object(fv, 'codex_pending', return_value=False) as pending, \
+                    mock.patch.object(fv, 'board_raw', return_value=('done', 0)) as board, \
+                    mock.patch.object(fv, 'panes', return_value={'dev': {'pane': '%1'}}), \
+                    mock.patch.object(fv, 'ps_table', return_value={}), \
+                    mock.patch.object(fv, 'agent_pid', return_value=('codex', path, 10)):
+                with mock.patch.object(fv, 'phone_client', return_value=(None, None)):
+                    self.assert_latest_read('use the new file', keyboard_reply, 'phone reply')
+                    self.assertIn('last prompt: use the new file', fv.cmd_status([]))
+                    board.return_value = ('wrapped', 0)
+                    self.assert_wrapped_read_and_status()
+                    board.return_value = ('done', 0)
+                short = fv.cmd_wait(['dev', '0'])
+                self.assertIn('phone reply', short)
+                self.assertIn('fv wait dev --full', short)
+                self.assertNotIn('phone ending', short)
+                for state, queued in [('done', False), ('working', False), ('done', True), ('needs', False)]:
+                    with self.subTest(state=state, queued=queued):
+                        pending.return_value = queued
+                        board.return_value = (state, 0)
+                        result = fv.cmd_wait(['dev', '--full', '0'])
+                        self.assertTrue(result.startswith('DONE:'))
+                        self.assertTrue(result.endswith(phone_reply))
+                        self.assertNotIn('keyboard reply', result)
+                        if queued or state == 'working':
+                            self.assertIn('queued or running work', result)
+                        if state == 'needs':
+                            self.assertIn('needs your attention', result)
+                board.return_value = ('needs', fv.STALE_NEEDS + 60)
+                pending.return_value = False
+                for has_receipt, expected_reply in [(True, phone_reply), (False, keyboard_reply)]:
+                    with self.subTest(has_receipt=has_receipt):
+                        if not has_receipt:
+                            fv.codex_receipt(path).unlink()
+                        result = fv.cmd_wait(['dev', '--full', '0'])
+                        self.assertTrue(result.startswith('DONE:'))
+                        self.assertTrue(result.endswith(expected_reply))
+                        self.assertNotIn('needs your attention', result)
+                board.return_value = (None, None)
+                self.assertTrue(fv.cmd_wait(['dev', '0']).startswith('UNSURE:'))
+
+    def test_codex_wait_recognizes_native_work_after_queue_drains(self):
+        fv = self.fv
+        path = 'rollout-' + str(fv.uuid.UUID(int=1)) + '.jsonl'
+        with tempfile.TemporaryDirectory() as home, mock.patch.object(fv, 'FALKEN_DIR', home), \
+                mock.patch.object(fv, 'panes', return_value={'dev': {'pane': '%1'}}), \
+                mock.patch.object(fv, 'ps_table', return_value={}), \
+                mock.patch.object(fv, 'agent_pid', return_value=('codex', path, 10)), \
+                mock.patch.object(fv, 'board_raw', return_value=('done', 0)), \
+                mock.patch.object(fv, 'codex_pending', return_value=False), \
+                mock.patch.object(fv, 'codex_history', return_value=('turn', 'inProgress', 'prompt', '')):
+            self.assertTrue(fv.cmd_wait(['dev', '0']).startswith('RUNNING:'))
+            fv.codex_receipt(path).write_text(str(fv.uuid.UUID(int=2)))
+            self.assertTrue(fv.cmd_wait(['dev', '0']).startswith('RUNNING:'))
+
+    def test_codex_revalidates_after_initialize_and_tracks_queue_acknowledgments(self):
+        fv = self.fv
+        thread = str(fv.uuid.UUID(int=1))
+        path = 'rollout-' + thread + '.jsonl'
+        pane = dict(twin=False, sync=False, in_mode=False, pane='%1')
+        with tempfile.TemporaryDirectory() as home, mock.patch.object(fv, 'FALKEN_DIR', home):
+            helper = Path(home) / 'codex'
+            frames = Path(home) / 'frames'
+            helper.write_text('#!' + sys.executable + '\n' + """
+import json, sys
+from pathlib import Path
+with Path(__file__).with_name('frames').open('w', buffering=1) as log:
+    log.write(sys.stdin.readline())
+    print('{"id":1,"result":{}}', flush=True)
+    for line in sys.stdin:
+        log.write(line)
+        request = json.loads(line)
+        if request['method'] == 'thread/queue/add':
+            if Path(__file__).with_name('ack').exists():
+                receipt = {'clientUserMessageId': request['params']['clientUserMessageId']}
+                print(json.dumps({'id': request['id'], 'result': {'queuedSubmission': receipt}}), flush=True)
+            break
+""")
+            helper.chmod(0o700)
+            receipt = fv.codex_receipt(path)
+            receipt.write_text(str(fv.uuid.UUID(int=2)))
+
+            def current_panes():
+                # The selection changes as the helper handles initialize.
+                return {'dev': dict(pane, pane='%2') if frames.exists() else pane}
+
+            with mock.patch.object(fv, 'ps_table', return_value={}), \
+                    mock.patch.object(fv, 'panes', side_effect=current_panes) as panes, \
+                    mock.patch.object(fv, 'agent_pid', return_value=('codex', path, 10)), \
+                    mock.patch.object(fv, 'exe_path', return_value=str(helper)), \
+                    mock.patch.object(fv, 'genuine', return_value=True), \
+                    mock.patch.object(fv, 'codex_files', return_value=(thread, path)), \
+                    mock.patch.object(fv, 'board_raw', return_value=('done', 0)), \
+                    mock.patch.object(fv, 'codex_pending', return_value=False), \
+                    mock.patch.object(fv, 'codex_history', return_value=('old', 'completed', 'continue', 'old reply')) as history:
+                with self.assertRaisesRegex(fv.Refuse, 'active Codex session changed'):
+                    fv.codex_queue('dev', pane, 'continue', False)
+                self.assertEqual([json.loads(line)['method'] for line in frames.read_text().splitlines()], ['initialize'])
+                self.assertEqual(receipt.read_text(), str(fv.uuid.UUID(int=2)))
+
+                panes.side_effect = None
+                panes.return_value = {'dev': pane}
+                out = fv.codex_queue('dev', pane, 'continue', False)
+                self.assertTrue(out.startswith('UNSURE:'))
+                self.assertIn('fv wait dev --full', out)
+                request = json.loads(frames.read_text().splitlines()[-1])
+                self.assertEqual(request['method'], 'thread/queue/add')
+                client = request['params']['clientUserMessageId']
+                self.assertEqual(receipt.read_text(), client)
+                history.return_value = None
+                wait = fv.cmd_wait(['dev', '0', '--full'])
+                history.assert_called_with(path, client)
+                self.assertTrue(wait.startswith('UNSURE:'))
+                self.assertIn('fv wait dev --full', wait)
+                history.return_value = ('old', 'completed', 'continue', 'old reply')
+                (Path(home) / 'ack').touch()
+                self.assertTrue(fv.codex_queue('dev', pane, 'continue', False).startswith('QUEUED:'))
+                request = json.loads(frames.read_text().splitlines()[-1])
+                self.assertEqual(receipt.read_text(), request['params']['clientUserMessageId'])
+                self.assertNotEqual(receipt.read_text(), client)
 
     def test_remote_walks_up_to_sshd_or_mosh(self):
         table = {50: (40, 'tmux attach'), 40: (30, '-zsh'), 30: (1, 'sshd-session: user@ttys016'),
@@ -1421,7 +1861,7 @@ class UnitTests(unittest.TestCase):
         self.assertEqual(self.fv.plain('a\x1b]8;;u\x1b\\b\x1b[1mc  '), 'abc')
 
     def test_records_split_on_newlines_only_and_twins_are_marked(self):
-        rec = '%s\t%%%d\t%d\t1\t1\t0\t/dev/ttys00%d\t0\t80\t$1'
+        rec = '%s\t%%%d\t%d\t1\t1\t0\t/dev/ttys00%d\t0\t80\t$1\tbash'
         out = '\n'.join([rec % ('work', 1, 11, 1), rec % ('zeta\u2028work', 2, 12, 2), rec % ('dup', 3, 13, 3),
                          rec % ('dup', 4, 14, 4)]) + '\n'
         self.fv.tmux = lambda *a, **k: out
