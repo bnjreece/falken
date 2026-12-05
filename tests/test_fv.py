@@ -49,8 +49,8 @@ draw() {
   elif [ "$mode" = ghost ]; then printf '%s\033[2mcheck the build\033[0m\r\n' "$P"
   else printf '%s\r\n' "$P"; fi
   [ "$mode" = draft2 ] && printf '  second row of a draft\r\n'
-  # While a turn runs, Claude Code's footer offers Esc.
-  case $mode in busy*) printf '%s\r\n  footer \xc2\xb7 esc to interrupt\r\n' "$R" ;; *) printf '%s\r\n  footer\r\n' "$R" ;; esac
+  # While a turn runs, Claude Code's footer offers Esc, but not while text sits in the box.
+  case $mode$buf in busy|busyback) printf '%s\r\n  footer \xc2\xb7 esc to interrupt\r\n' "$R" ;; *) printf '%s\r\n  footer\r\n' "$R" ;; esac
   # Like Claude Code, keep the terminal cursor on the text cursor (row 2, after the glyph).
   [ "$home" = 1 ] && col=3 || col=$((3 + ${#buf}))
   printf '\033[2;%dH' "$col"
@@ -352,6 +352,29 @@ class StatusReadTests(FvCase):
         rc, out = self.fv('read', 'alpha')
         self.assertNotIn('Fix the login bug', out)
         self.assertIn('Screen', out)
+
+    def test_an_interrupted_turn_reads_as_stopped_though_the_board_says_working(self):
+        # Esc fires no Claude Code hook, so the board keeps saying working; the transcript knows.
+        from datetime import datetime, timezone
+        def iso(t):
+            return datetime.fromtimestamp(t, timezone.utc).isoformat().replace('+00:00', 'Z')
+        self.set_state('alpha', 'working', age=60)
+        self.append(self.chain('user', 'write a long story', timestamp=iso(time.time() - 59)),
+                    self.chain('assistant', say('Once upon'), timestamp=iso(time.time() - 50)),
+                    self.chain('user', '[Request interrupted by user]', timestamp=iso(time.time() - 40)))
+        self.assertIn('alpha - stopped (interrupted) for', self.fv('status')[1])
+        self.assertIn('alpha is stopped (interrupted)', self.fv('read', 'alpha')[1])
+        t = time.time()
+        self.assertIn('alpha is stopped', self.fv('wait', 'alpha')[1])
+        self.assertLess(time.time() - t, 5)
+        self.assertIn('not working on anything', self.fv('stop', 'alpha')[1])
+        self.start_on_enter('alpha')
+        rc, out = self.fv('send', 'alpha', 'try again')            # no --queue needed
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.typed('alpha'), 'try again\n')
+        # An interrupt older than the board's last write is an earlier turn: still working.
+        self.set_state('alpha', 'working', age=10)
+        self.assertIn('alpha - working', self.fv('status')[1])
 
     def test_stale_needs_reads_as_idle(self):
         self.set_state('gamma', 'needs', age=9 * 3600)
@@ -810,6 +833,16 @@ class SendTests(FvCase):
         self.assertNotIn('was typed', str(e.exception))
         self.assertNotIn('secret', self.tmux('capture-pane', '-p', '-t', '=alpha:'))
 
+    def test_typing_from_an_attached_client_holds_enter(self):
+        fv = self.in_process()
+        clocks = iter([100, 250])
+        with mock.patch.object(fv, 'typing_clock', lambda p: next(clocks)):
+            with self.assertRaises(fv.Refuse) as e:
+                fv.cmd_send(['alpha', 'hello'])
+        self.assertIn('someone typed in alpha', str(e.exception))
+        self.assertIn('Enter was not pressed', str(e.exception))
+        self.assertEqual(self.typed('alpha', wait=0.5), '')
+
     def test_text_ending_in_a_semicolon_arrives_whole(self):
         self.start_on_enter('alpha')
         rc, out = self.fv('send', 'alpha', 'run it; then stop;')
@@ -1106,6 +1139,22 @@ class UnitTests(unittest.TestCase):
         self.assertIsNone(self.fv.composer(menu, 'claude'))
         self.assertIsNone(self.fv.box_window(menu))
         self.assertIn('Esc would answer it', self.fv.turn_running(menu))
+
+    def test_read_back_stops_when_the_cursor_is_not_in_the_box(self):
+        fv = self.fv
+        rows = ['', '\u2500\u2500\u2500 \u2191 2 more ' + '\u2500' * 10, '  b', '  c', '\u2500' * 22, '  footer']
+        sent = []
+        with mock.patch.object(fv, 'keys', lambda p, *k, **kw: sent.append(k)), \
+                mock.patch.object(fv, 'snapshot', lambda pane: (rows, (2, 0))), \
+                mock.patch.object(fv.time, 'sleep', lambda s: None):
+            self.assertIsNone(fv.whole_draft({'pane': '%1'}, 4))
+            # A question on screen during read-back stops it too.
+            rows[0] = 'Do you want to proceed?'
+            self.assertIsNone(fv.whole_draft({'pane': '%1'}, 4))
+        self.assertEqual(sent, [('C-a',), ('C-a',)])          # never a Down
+        # On a scrolled row a leading ❯ is the user's text, not the prompt glyph.
+        self.assertEqual(fv.box_rows(['  \u276f klm'], [0], 'claude', first=False), ['\u276f klm'])
+        self.assertEqual(fv.box_rows(['\u276f\xa0klm'], [0], 'claude'), ['klm'])
 
     def test_cells_and_cursor(self):
         self.assertEqual(self.fv.cells('ab\u754ce\u0301'), 5)

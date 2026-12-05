@@ -20,6 +20,7 @@ refuses any word listed in ~/.falken/fv-blocked-words (one per line, kept
 outside the repo). Every line fv prints has those words redacted.
 """
 import ctypes
+from datetime import datetime
 import difflib
 import fcntl
 import glob
@@ -41,10 +42,10 @@ FALKEN_DIR = os.path.join(HOME, '.falken')
 BLOCKED_FILE = os.path.join(FALKEN_DIR, 'fv-blocked-words')
 LOCK_FILE = os.path.join(FALKEN_DIR, 'fv.lock')
 STALE_NEEDS = 8 * 3600          # same rule as the hot switcher: an 8 h old ✋ shows as idle
-ORDER = {'needs': 0, 'working': 1, 'done': 2, 'idle': 3, 'wrapped': 4}
-SAY = {'needs': 'needs you', 'working': 'working', 'done': 'done',
+ORDER = {'needs': 0, 'working': 1, 'stopped': 2, 'done': 2, 'idle': 3, 'wrapped': 4}
+SAY = {'needs': 'needs you', 'working': 'working', 'done': 'done', 'stopped': 'stopped (interrupted)',
        'idle': 'idle', 'wrapped': 'wrapped', 'unknown': 'in an unknown state'}
-FREE = ('idle', 'done', 'wrapped')
+FREE = ('idle', 'done', 'wrapped', 'stopped')
 AGENTS = ('claude', 'codex', 'copilot')
 SAFE_NAME = re.compile(r'[A-Za-z0-9_.-]+')   # session names fv will type into (they go in a tmux format)
 OPTIONS = ('--queue', '--slash')
@@ -211,6 +212,49 @@ def board_raw(name, now=None):
         age = (now if now is not None else time.time()) - os.path.getmtime(path)
     except (OSError, ValueError):
         return None, None
+    return st, age
+
+
+def interrupted_at(path, since):
+    """When the turn in the Claude transcript PATH was interrupted (epoch seconds), if its newest
+    turn record is that interrupt and was written at or after SINCE; else None. Claude Code fires
+    no hook on an Esc interrupt, so the board keeps saying working until the next prompt."""
+    if not path:
+        return None
+    try:
+        with open(path, 'rb') as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - (1 << 16)))
+            data = f.read()
+    except OSError:
+        return None
+    for line in reversed(data.split(b'\n')):
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if (not isinstance(rec, dict) or rec.get('type') not in ('user', 'assistant')
+                or rec.get('isSidechain') or rec.get('isMeta')):
+            continue
+        if not _interrupt(rec):
+            return None
+        try:
+            when = datetime.fromisoformat(str(rec.get('timestamp')).replace('Z', '+00:00')).timestamp()
+        except ValueError:
+            return None
+        return when if when >= since - 1 else None
+    return None
+
+
+def live_state(name, path, now=None):
+    """board_state(), except that a board still saying working after the turn was interrupted
+    reads as stopped, aged from the interrupt."""
+    now = now if now is not None else time.time()
+    st, age = board_state(name, now)
+    if st == 'working' and age is not None:
+        when = interrupted_at(path, now - age)
+        if when is not None:
+            return 'stopped', max(0.0, now - when)
     return st, age
 
 
@@ -637,14 +681,15 @@ def editable(row):
     return ''.join(out)
 
 
-def box_rows(rows, idxs, kind):
+def box_rows(rows, idxs, kind, first=True):
     """The input box's rows as typed text: no prompt glyph, no dim text, no wrap indentation.
     Claude's box keeps every row (a blank row is a line break); Codex's loses only the empty
-    rows at its bottom, where its dimmed hints were."""
+    rows at its bottom, where its dimmed hints were. FIRST is False when the top row on screen is
+    not the draft's first row (it scrolled): then a leading ❯ is the user's text, not the glyph."""
     out = []
     for n, i in enumerate(idxs):
         row = editable(rows[i]).replace('\xa0', ' ')
-        if n == 0:
+        if n == 0 and first:
             row = row.lstrip()
             if row[:1] in ('\u276f', '\u203a'):
                 row = row[1:]
@@ -696,14 +741,19 @@ def whole_draft(p, total):
     time.sleep(0.15)
     got, cur = {}, 0
     for _ in range(total + 1):
+        if left() < 5:                       # leave time for the checks before Enter
+            return None
         rows, where = snapshot(p['pane'])
-        view = box_window([plain(r) for r in rows]) if rows else None
+        flat = [plain(r) for r in rows] if rows else []
+        view = box_window(flat)
         if not view or where is None:
             return None
         above, idxs, below = view
-        if above + len(idxs) + below != total or where[1] - idxs[0] + above != cur:
+        rest = '\n'.join(r for i, r in enumerate(flat) if i not in idxs)
+        if (MENU.search(rest) or DIALOG.search(rest) or where[1] not in idxs
+                or above + len(idxs) + below != total or where[1] - idxs[0] + above != cur):
             return None
-        for n, text in enumerate(box_rows(rows, idxs, 'claude')):
+        for n, text in enumerate(box_rows(rows, idxs, 'claude', first=not above)):
             if got.setdefault(above + n, text) != text:
                 return None
         if len(got) == total:
@@ -770,6 +820,15 @@ def keys(p, *what, literal=None):
         raise Refuse('Not sent: the pane of %s moved to another session or window just now.' % p['name'])
 
 
+def typing_clock(p):
+    """When a person last pressed a key in a tmux client attached to P's session (tmux's
+    client_activity; keys fv sends with send-keys or paste-buffer do not move it), or None."""
+    out = tmux('list-clients', '-t', p['sid'], '-F', '#{client_activity}')
+    if out is None:
+        return None
+    return max([int(v) for v in out.split() if v.isdigit()] or [0])
+
+
 def snapshot(pane):
     """The visible screen (viewport() rows) and the cursor (x, y), from one tmux command so both
     describe the same moment. (None, None) on failure."""
@@ -805,7 +864,7 @@ def cursor_problem(rows, cursor, typed):
     if typed is None:
         want = (2, idxs[0])
     else:
-        want = (2 + cells(box_rows(rows, idxs, 'claude')[-1]), idxs[-1])
+        want = (2 + cells(box_rows(rows, idxs, 'claude', first=not hidden_above(flat, idxs))[-1]), idxs[-1])
     if cursor != want:
         return DRAFT if typed is None else 'its prompt box does not hold exactly the text fv typed'
     return None
@@ -831,7 +890,8 @@ def screen_problem(rows, kind, typed=None, width=None):
         hidden = hidden_above(flat, idxs) if kind == 'claude' else 0
         if typed is None and (box_text(rows, idxs, kind) or hidden or (kind == 'claude' and len(idxs) != 1)):
             return DRAFT                             # an empty Claude box is one empty row
-        if typed is not None and not same_text(box_rows(rows, idxs, kind), typed, width or 0, hidden):
+        if typed is not None and not same_text(box_rows(rows, idxs, kind, first=not hidden), typed,
+                                               width or 0, hidden):
             return 'its prompt box does not hold exactly the text fv typed'
     return None
 
@@ -894,8 +954,8 @@ def cmd_status(args):
     _, on_screen = phone_client(table)
     rows = []
     for name, p in ps.items():
-        st, age = board_state(name)
         kind, path = agent_of(p, table)
+        st, age = live_state(name, path)
         title = reply = None
         if path and left() > 8:
             turn = last_turn(path)
@@ -907,7 +967,7 @@ def cmd_status(args):
     for r in rows:
         counts.setdefault(r[3], []).append(r[2])
     head = '%d sessions.' % len(rows)
-    for st in ('needs', 'working', 'done'):
+    for st in ('needs', 'working', 'stopped', 'done'):
         if counts.get(st):
             head += ' %s: %s.' % (SAY[st].capitalize(), ', '.join(counts[st]))
     out = [head]
@@ -931,8 +991,8 @@ def cmd_read(args):
     ps = panes()
     name = resolve(' '.join(rest), list(ps), strict=False)
     p = ps[name]
-    st, age = board_state(name)
     kind, path = agent_of(p, ps_table())
+    st, age = live_state(name, path)
     head = '%s is %s%s.' % (name, SAY.get(st, st), ' (' + human(age) + ')' if age is not None else '')
     if scr or not path:
         why = '' if scr else ' (%s has no transcript fv can read, so this is the screen)' % kind
@@ -1018,7 +1078,7 @@ def _owned(name, kind_needed=None, pane=None):
     if p['sync']:
         raise Refuse('Not sent: %s has synchronized panes, so the keys would reach other panes too.' % name)
     table = ps_table()
-    kind, _, apid = agent_pid(p, table)
+    kind, p['transcript'], apid = agent_pid(p, table)
     if kind == 'shell':
         raise Refuse('Not sent: no coding agent owns %s right now, and fv never types into a shell.' % name)
     if kind != 'claude':
@@ -1038,7 +1098,9 @@ def _owned(name, kind_needed=None, pane=None):
 
 def _ready(name, kind_needed, queue, typed, cursor=None, pane=None):
     p, kind = _owned(name, kind_needed, pane)
-    st, _ = board_raw(name)                  # raw: an old question still holds the prompt box
+    st, age = board_raw(name)                # raw: an old question still holds the prompt box
+    if st == 'working' and interrupted_at(p['transcript'], time.time() - age) is not None:
+        st = 'stopped'
     if st is None:
         raise Refuse('Not sent: Falken has no readable state for %s, so fv cannot tell whether it is free.' % name)
     if st == 'needs':
@@ -1104,6 +1166,10 @@ def cmd_send(args):
                     raise Refuse('Not sent: another fv send is still running. Try again in a moment.')
                 time.sleep(0.25)
         p, kind, st = ready(name, queue=queue)
+        # Queued or not is read off the empty box before typing: Claude Code hides "esc to
+        # interrupt" while text sits in its box.
+        running = st == 'working' and turn_running(p['rows']) is None
+        clock = typing_clock(p)
         if left() < 6:
             raise Refuse('Not sent: fv ran short of time before typing. Nothing was typed; try again.')
         before = os.path.getmtime(os.path.join(BOARD, name))
@@ -1129,15 +1195,17 @@ def cmd_send(args):
                 flat = [plain(r) for r in p2['rows']]
                 view = box_window(flat)
                 if (not view or view[2] or view[0] + len(view[1]) != len(whole)
-                        or box_rows(p2['rows'], view[1], 'claude') != whole[view[0]:]):
+                        or box_rows(p2['rows'], view[1], 'claude', first=not view[0]) != whole[view[0]:]):
                     raise Refuse('Not sent: the long text in %s changed while fv checked it.' % name)
+            if clock is None or typing_clock(p2) != clock:
+                raise Refuse('Not sent: someone typed in %s while fv was sending.' % name)
             if left() < 2:
                 raise Refuse('Not sent: fv ran short of time.')
         except Refuse as e:
             raise Refuse('%s The text was typed into %s but Enter was not pressed; check its screen.' % (e, name))
         # The board can say working after a turn ended without a hook (an Esc interrupt): only a
-        # turn running on the screen that was just checked means the text waits in line.
-        running = st == 'working' and turn_running(p2['rows']) is None
+        # turn shown running before typing, and still working now, means the text waits in line.
+        running = running and st == 'working'
         keys(p, 'Enter')
     if running:
         return 'Queued in %s behind the current task.' % name
@@ -1194,7 +1262,10 @@ def cmd_stop(args):
             p, _ = _owned(name)
         except Refuse as e:
             raise Refuse(str(e).replace('Not sent:', 'Not stopped:', 1))
-        st, _ = board_raw(name)
+        st, age = board_raw(name)
+        since = time.time() - (age or 0)
+        if st == 'working' and interrupted_at(p['transcript'], since) is not None:
+            st = 'stopped'
         if st == 'needs':
             raise Refuse('Not stopped: %s is waiting on a question or approval, not running. Look with '
                          'fv read %s --screen and answer it there.' % (name, name))
@@ -1215,8 +1286,12 @@ def cmd_stop(args):
         if idxs and not (MENU.search(rest) or DIALOG.search(rest)) and turn_running(rows):
             back = (' Its prompt went back into the input box, so clear or send it there before fv send.'
                     if idxs and (box_text(rows, idxs, 'claude') or hidden_above(flat, idxs)) else '')
-            return ('Stopped the current turn in %s. The session is still open.%s Falken can keep showing '
-                    'it as working until its next prompt, so to give it a new instruction use fv send --queue %s.'
+            if interrupted_at(p['transcript'], since) is not None:
+                return 'Stopped the current turn in %s. The session is still open.%s' % (name, back)
+            # Stopped before it wrote anything: Claude Code drops that turn from the transcript, so
+            # only the screen shows the stop and the board keeps saying working until the next prompt.
+            return ('Stopped the current turn in %s. The session is still open.%s fv status may still say '
+                    'working until its next prompt; to give it a new instruction use fv send --queue %s.'
                     % (name, back, name))
     return ('Pressed Esc in %s, but fv could not confirm the turn stopped. Check with fv read %s --screen.'
             % (name, name))
@@ -1227,13 +1302,15 @@ def cmd_wait(args):
     if len(args) > 1 and args[-1].isdigit():
         secs = min(WAIT_MAX, int(args[-1]))
         args = args[:-1]
-    name = resolve(' '.join(args), list(panes()), strict=False)
+    ps = panes()
+    name = resolve(' '.join(args), list(ps), strict=False)
+    _, path = agent_of(ps[name], ps_table())
     secs = max(0, min(secs, int(left() - 1)))
     end = time.monotonic() + secs
-    st, _ = board_state(name)
+    st, _ = live_state(name, path)
     while st == 'working' and time.monotonic() < end:
         time.sleep(0.5)
-        st, _ = board_state(name)
+        st, _ = live_state(name, path)
     if st == 'working':
         return '%s is still working after %d more seconds. Wait again or check later.' % (name, secs)
     return '%s is %s. Read the result with fv read %s.' % (name, SAY.get(st, st), name)
