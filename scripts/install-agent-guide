@@ -1,0 +1,36 @@
+#!/usr/bin/env python3
+"""Link Falken's shared skill into the current user's two harnesses."""
+
+import os
+import sys
+from pathlib import Path
+
+
+def install():
+    source = Path(__file__).resolve().parents[1] / "skills" / "falken-voice"
+    if not (source / "SKILL.md").is_file():
+        raise ValueError(f"Missing guide in checkout: {source}")
+    home = Path.home()
+    roots = [
+        Path(os.environ.get("CLAUDE_CONFIG_DIR") or home / ".claude") / "skills",
+        home / ".agents" / "skills",
+    ]
+    missing = []
+    for root in dict.fromkeys(path.resolve() for path in roots):
+        link = root / source.name
+        if link.is_symlink() and link.resolve() == source:
+            continue
+        if link.is_symlink() or link.exists():
+            raise ValueError(f"Existing skill at {link}. Inspect it before installing.")
+        missing.append(link)
+    for link in missing:
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(source, target_is_directory=True)
+    print(f"Claude Code and Codex skill: {source / 'SKILL.md'}")
+
+
+if __name__ == "__main__":
+    try:
+        install()
+    except (OSError, RuntimeError, ValueError) as error:
+        sys.exit(str(error))

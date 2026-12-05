@@ -27,10 +27,20 @@ Falken is a handful of small, fast shell scripts plus thin Claude Code, Codex an
 
 ```bash
 git clone https://github.com/bnjreece/falken ~/falken
+mkdir -p ~/bin
 ln -s ~/falken/bin/* ~/bin/          # put the scripts on your PATH
+~/falken/scripts/install-agent-guide
 ```
 
 Then wire the tmux keybinds + status line into `~/.tmux.conf`, and the Claude hook into `~/.claude/settings.json`. Codex hooks are injected by `codex-falken` only for `xsd` sessions, and Copilot CLI hooks only for sessions started through `copilot-falken`, as `ghsd` does (`copilot-plugin/` stays in the clone; it is not linked into `~/bin`). [`FALKEN.md`](FALKEN.md) has the full design log.
+
+## First session
+
+Start a fresh Claude Code or Codex session in any project and ask, “Using Falken, how do I check a session without waking it?” Both harnesses discover the same [operating guide](skills/falken-voice/SKILL.md). The installer links it under the user's Claude Code and Codex skills directories and preserves existing custom skills. Pulling a reviewed update into the same checkout updates both links.
+
+For an external voice agent with SSH command access, set its Falken instructions to read `~/.agents/skills/falken-voice/SKILL.md` on the host when asked to operate a session. Then try “Read the latest reply from NAME.” The phone client needs that host connection and instruction. It can run `~/bin/fv help` to check which actions the installed release supports. On a fresh host, configure the private blocked-word list described above before enabling sends.
+
+Contribute rules shared by Falken users to the operating guide first. A project's own repo owns its workflow and release policy. The user's private harness configuration owns personal permissions and credentials.
 
 ## Files
 
