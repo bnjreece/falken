@@ -1174,6 +1174,11 @@ class WaitSwitchTests(FvCase):
                 mock.patch.object(fv, 'live_state', lambda *a, **k: ('done', 1)):
             out = fv.cmd_wait(['alpha'])
         self.assertTrue(out.startswith('DONE: alpha is done'), out)
+        # Out of time to check identity: UNSURE, never RUNNING.
+        with mock.patch.object(fv, 'left', lambda: 2.0), \
+                mock.patch.object(fv, 'live_state', lambda *a, **k: ('working', 1)):
+            out = fv.cmd_wait(['alpha', '0'])
+        self.assertTrue(out.startswith('UNSURE:'), out)
         # Still working, but the agent left: GONE, not RUNNING.
         pids = iter([('claude', '/a.jsonl', 111), ('shell', None, None)])
         with mock.patch.object(fv, 'agent_pid', lambda *a: next(pids)), \

@@ -1476,6 +1476,7 @@ def _clear_loop(name, p, check, look):
             if look()[5] != sig:
                 last = want = None
                 continue
+            check()                          # still the same Claude Code prompt fv cleared
             if said:
                 return ('CLEARED: the draft in %s. It said: "%s"%s. Pressing Ctrl-Y in that session brings it '
                         'back.' % (name, clip(said, 300, 'fv read %s --screen' % name),
@@ -1519,8 +1520,9 @@ def cmd_wait(args):
                  'unless the user asks.' % name)
     else:
         short = '%s: %s is %s. Read it with fv read %s.' % (word, name, SAY.get(st, st), name)
+    unsure = 'UNSURE: fv ran out of time to check %s. Ask the user before waiting again.' % name
     if left() < 2.5:
-        return short
+        return unsure                        # no status fv could not tie to the program it waited on
     # Before saying anything about the task: is it still the program fv waited on?
     now = panes().get(name)
     if not now or now['pane'] != pane:       # the same session and pane, never a look-alike name
@@ -1530,7 +1532,17 @@ def cmd_wait(args):
     _, now_path, now_apid = agent_pid(now, ps_table())
     if now_apid != apid or (path is not None and now_path != path):
         return 'GONE: the program fv waited on in %s has ended; something else runs there now.' % name
-    if st == 'working' or path is None or left() < 2.5:
+    if path is None and now_path is not None:
+        # The same agent wrote its first transcript meanwhile: judge its state by that transcript.
+        st, _ = live_state(name, now_path, pane)
+        word = {'working': 'RUNNING', 'done': 'DONE', 'needs': 'NEEDS THE USER',
+                'stopped': 'STOPPED'}.get(st, st.upper())
+        short = ('RUNNING: %s is still working. Tell the user it is still running. Do not run fv wait again '
+                 'unless the user asks.' % name if st == 'working'
+                 else '%s: %s is %s. Read it with fv read %s.' % (word, name, SAY.get(st, st), name))
+    if left() < 2.5:
+        return unsure
+    if st == 'working' or path is None:
         return short                         # no transcript proves which conversation this is: no screen
     try:
         out = read_pane(name, now, expect=path)
