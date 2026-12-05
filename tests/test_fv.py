@@ -885,7 +885,7 @@ class SendTests(FvCase):
 
     def test_typing_from_an_attached_client_holds_enter(self):
         fv = self.in_process()
-        clocks = iter([100, 100, 250])           # before any key, after Ctrl-E, before Enter
+        clocks = iter([100, 100, 100, 250])      # before any key, before Ctrl-E, after it, before Enter
         with mock.patch.object(fv, 'typing_clock', lambda p: next(clocks)):
             with self.assertRaises(fv.Refuse) as e:
                 fv.cmd_send(['alpha', 'hello'])
@@ -1040,6 +1040,13 @@ class SendTests(FvCase):
         self.assertIn('did not show', str(e.exception))
         self.assertEqual([k for k in sent if 'Down' in k], [('Down',)])
 
+    def test_a_blank_first_row_under_a_scroll_border_is_still_the_box(self):
+        fv = load_fv()
+        top = '\u2500' * 10 + ' \u2191 3 more ' + '\u2500' * 10
+        rule = '\u2500' * len(top)
+        self.assertEqual(fv.box_window([top, '', '  text', rule]), (3, [1, 2], 0))
+        self.assertEqual(fv.composer([top, '', '  text', rule], 'claude'), [1, 2])
+
     def test_clear_removes_spaces_the_cursor_sits_before(self):
         self.new('sp', 'spaces', 'claude')
         rc, out = self.fv('clear', 'sp')
@@ -1149,6 +1156,12 @@ class WaitSwitchTests(FvCase):
                 mock.patch.object(fv, 'live_state', lambda *a, **k: ('done', 1)):
             out = fv.cmd_wait(['alpha'])
         self.assertEqual(out, 'GONE: alpha closed or changed while fv waited.')
+        # Same pane, but Claude restarted there with a new conversation: not that one's reply either.
+        paths = iter([('claude', '/old.jsonl'), ('claude', '/new.jsonl')])
+        with mock.patch.object(fv, 'agent_of', lambda *a: next(paths)), \
+                mock.patch.object(fv, 'live_state', lambda *a, **k: ('done', 1)):
+            out = fv.cmd_wait(['alpha'])
+        self.assertIn('GONE: the conversation fv waited on in alpha has ended', out)
 
     def test_every_call_is_logged_without_the_text_sent(self):
         self.start_on_enter('alpha')
