@@ -63,6 +63,10 @@ DIALOG = re.compile(r'Enter to select|Do you want to proceed', re.I)
 RULE = '\u2500'                 # ─, the line around Claude Code's prompt box
 # A draft taller than Claude Code's box scrolls inside it; the top border then counts the rows above.
 SCROLLED = re.compile(r'^\s*\u2500+ \u2191 (\d+) more \u2500')
+# A selected numbered choice ("❯ 1. Yes"). Claude Code's prompt glyph is followed by a no-break
+# space instead, so a prompt the user starts with "1." is still the prompt line.
+CHOICE = re.compile(r'^\u276f[ \t]+\d+\.\s')
+SCROLLED_DOWN = re.compile(r'^\s*\u2500+ \u2193 (\d+) more \u2500')   # ... and the rows below it
 SGR = re.compile(r'\x1b\[[0-9;]*m')
 ESCAPE = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b.')
 DRAFT = 'there is half-typed text in its prompt box'
@@ -591,7 +595,8 @@ def composer(rows, kind):
     the bottom of the screen. Copilot: not known, so None."""
     for i in range(len(rows) - 1, -1, -1):
         if kind == 'claude' and i and rows[i - 1].lstrip().startswith(RULE) and (
-                rows[i].startswith('\u276f') or (SCROLLED.match(rows[i - 1]) and rows[i].startswith('  '))):
+                (rows[i].startswith('\u276f') and not CHOICE.match(rows[i]))
+                or (SCROLLED.match(rows[i - 1]) and rows[i].startswith('  '))):
             # The closing border is as wide as the opening one and made only of ─; a draft row
             # that merely starts with ─ is not it.
             width = len(rows[i - 1].rstrip())
@@ -661,15 +666,55 @@ def hidden_above(rows, idxs):
     return int(m.group(1)) if m else 0
 
 
-def wrapped_rows(text, room):
-    """Rows TEXT takes when wrapped at word breaks into rows of at most ROOM columns."""
-    rows, used = 0, None
-    for word in text.split(' '):
-        if used is not None and used + 1 + cells(word) <= room:
-            used += 1 + cells(word)
-        else:
-            rows, used = rows + 1, cells(word)
-    return rows
+def box_window(flat):
+    """Claude Code's box while a draft scrolls inside it, as (rows above, row indexes, rows below),
+    or None. FLAT is plain() rows. The top border may read "↑ N more" and the bottom one "↓ N more"."""
+    for i in range(len(flat) - 1, 0, -1):
+        top = flat[i - 1]
+        if not top.lstrip().startswith(RULE):
+            continue
+        up = SCROLLED.match(top)
+        if not ((flat[i].startswith('\u276f') and not CHOICE.match(flat[i]))
+                or (up and flat[i].startswith('  '))):
+            continue
+        width = len(top.rstrip())
+        for j in range(i + 1, len(flat)):
+            row = flat[j].rstrip()
+            down = SCROLLED_DOWN.match(row)
+            if down or (len(row) == width and set(row) == {RULE}):
+                return (int(up.group(1)) if up else 0), list(range(i, j)), (int(down.group(1)) if down else 0)
+        return None
+    return None
+
+
+def whole_draft(p, total):
+    """All TOTAL rows of a draft that has scrolled inside Claude Code's box, as typed text, read by
+    moving Claude Code's own cursor: Ctrl-A (start of the text) shows the top rows, and each Down
+    moves one row. fv never presses Down past the last row (there it could reach the prompt
+    history), and every view must place the cursor on the row fv expects. None if anything is off."""
+    keys(p, 'C-a')
+    time.sleep(0.15)
+    got, cur = {}, 0
+    for _ in range(total + 1):
+        rows, where = snapshot(p['pane'])
+        view = box_window([plain(r) for r in rows]) if rows else None
+        if not view or where is None:
+            return None
+        above, idxs, below = view
+        if above + len(idxs) + below != total or where[1] - idxs[0] + above != cur:
+            return None
+        for n, text in enumerate(box_rows(rows, idxs, 'claude')):
+            if got.setdefault(above + n, text) != text:
+                return None
+        if len(got) == total:
+            return [got[n] for n in range(total)]
+        step = min(len(idxs), total - 1 - cur)
+        if step <= 0:
+            return None
+        keys(p, *['Down'] * step)
+        cur += step
+        time.sleep(0.15)
+    return None
 
 
 def box_text(rows, idxs, kind):
@@ -682,9 +727,8 @@ def same_text(box, typed, width, hidden=0):
     row, a short row, or a "[Pasted text #N]" placeholder never matches.
 
     When HIDDEN rows have scrolled out of the top of the box, the rows on screen must be exactly
-    the end of TYPED, and the rest of TYPED must fill about HIDDEN rows. Claude Code's wrapping is
-    not plain greedy, so the count may be off by the difference between rows of width - 7 and
-    width - 3 columns, but not more. The box was proven empty before typing."""
+    the end of TYPED. That alone does not prove the hidden rows: fv send reads them all back with
+    whole_draft() before it presses Enter."""
     if not box or any(not r for r in box):
         return False
     for prev, nxt in zip(box, box[1:]):
@@ -697,8 +741,7 @@ def same_text(box, typed, width, hidden=0):
     m = re.fullmatch(r'(.*?)\ ?' + pattern, typed, re.S)
     if not m or not m.group(1).strip():
         return False
-    rest = m.group(1).strip()
-    return wrapped_rows(rest, width - 3) <= hidden <= wrapped_rows(rest, width - 7)
+    return True
 
 
 def keys(p, *what, literal=None):
@@ -947,11 +990,11 @@ def send_text(args):
     return ''
 
 
-def ready(name, kind_needed=None, queue=False, typed=None):
+def ready(name, kind_needed=None, queue=False, typed=None, pane=None):
     """Re-read everything that decides whether keystrokes may go to NAME; refuse if not. Before
     typing, Ctrl-E (end of line) goes in once the screen shows the plain prompt box, and then
     every check runs again on fresh readings."""
-    p, kind, st = _ready(name, kind_needed, queue, typed)
+    p, kind, st = _ready(name, kind_needed, queue, typed, pane=pane)
     if typed is None:
         keys(p, 'C-e')
         time.sleep(0.15)
@@ -960,8 +1003,9 @@ def ready(name, kind_needed=None, queue=False, typed=None):
 
 
 def _owned(name, kind_needed=None, pane=None):
-    """The pane of NAME and its agent, if fv may press keys there at all: one plain session name,
-    one pane, not synchronized, not in copy mode, owned by the real installed Claude Code."""
+    """The pane of NAME and its agent, if fv may press keys there at all: a plain session name that
+    only one session answers to, its active pane not synchronized and not in copy mode, owned by the
+    real installed Claude Code. keys() aims at that pane's id, so other panes never get the keys."""
     if not SAFE_NAME.fullmatch(name):
         raise Refuse('Not sent: fv types only into sessions named with letters, digits, dot, dash or '
                      'underscore.')
@@ -1012,6 +1056,7 @@ def _ready(name, kind_needed, queue, typed, cursor=None, pane=None):
     if why:
         raise Refuse('Not sent: in %s, %s. Look with fv read %s --screen and deal with it there first.'
                      % (name, why, name))
+    p['rows'] = rows                         # the very screen these checks passed
     return p, kind, st
 
 
@@ -1069,13 +1114,30 @@ def cmd_send(args):
             p2, _, st = ready(name, kind_needed=kind, queue=queue, typed=text)
             if p2['pane'] != p['pane']:
                 raise Refuse('Not sent: the pane of %s changed.' % name)
+            flat = [plain(r) for r in p2['rows']]
+            idxs = composer(flat, 'claude') or []
+            hidden = hidden_above(flat, idxs)
+            if hidden:
+                # Only the end of a long draft is on screen: read every row back before Enter.
+                width = len(flat[idxs[0] - 1].rstrip())
+                whole = whole_draft(p2, hidden + len(idxs))
+                if whole is None or not same_text(whole, text, width):
+                    raise Refuse('Not sent: fv could not read back all of the long text in %s to check it.' % name)
+                keys(p2, 'C-e')
+                time.sleep(0.15)
+                p2, _, st = ready(name, kind_needed=kind, queue=queue, typed=text, pane=p['pane'])
+                flat = [plain(r) for r in p2['rows']]
+                view = box_window(flat)
+                if (not view or view[2] or view[0] + len(view[1]) != len(whole)
+                        or box_rows(p2['rows'], view[1], 'claude') != whole[view[0]:]):
+                    raise Refuse('Not sent: the long text in %s changed while fv checked it.' % name)
             if left() < 2:
                 raise Refuse('Not sent: fv ran short of time.')
         except Refuse as e:
             raise Refuse('%s The text was typed into %s but Enter was not pressed; check its screen.' % (e, name))
         # The board can say working after a turn ended without a hook (an Esc interrupt): only a
-        # turn running on screen means the text waits in line.
-        running = st == 'working' and turn_running(viewport(p['pane'])) is None
+        # turn running on the screen that was just checked means the text waits in line.
+        running = st == 'working' and turn_running(p2['rows']) is None
         keys(p, 'Enter')
     if running:
         return 'Queued in %s behind the current task.' % name
@@ -1145,15 +1207,19 @@ def cmd_stop(args):
     while left() > 1 and time.monotonic() - START < 10:
         time.sleep(0.5)
         rows = viewport(p['pane'])
-        if turn_running(rows):
-            flat = [plain(r) for r in rows or []]
-            idxs = composer(flat, 'claude') or []
+        if panes().get(name, {}).get('pane') != p['pane'] or rows is None:
+            break
+        flat = [plain(r) for r in rows]
+        idxs = composer(flat, 'claude') or []
+        rest = '\n'.join(r for i, r in enumerate(flat) if not idxs or i != idxs[0])
+        if idxs and not (MENU.search(rest) or DIALOG.search(rest)) and turn_running(rows):
             back = (' Its prompt went back into the input box, so clear or send it there before fv send.'
                     if idxs and (box_text(rows, idxs, 'claude') or hidden_above(flat, idxs)) else '')
             return ('Stopped the current turn in %s. The session is still open.%s Falken can keep showing '
                     'it as working until its next prompt, so to give it a new instruction use fv send --queue %s.'
                     % (name, back, name))
-    return 'Pressed Esc in %s, but it still looks busy. Check with fv read %s --screen.' % (name, name)
+    return ('Pressed Esc in %s, but fv could not confirm the turn stopped. Check with fv read %s --screen.'
+            % (name, name))
 
 
 def cmd_wait(args):

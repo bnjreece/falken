@@ -31,6 +31,8 @@ mode=$1 out=$3
 [ "$mode" = codexdraft ] && buf='old draft'
 home=0; [ "$mode" = spaces ] && buf='  ' && home=1     # spaces in the box, cursor moved before them
 R=$'\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80' P=$'\xe2\x9d\xaf\xc2\xa0' C=$'\xe2\x80\xba '
+# scroll*: a long draft scrolling inside the box, drawn by a child (SCROLL, below).
+[[ $mode == scroll* ]] && { python3 "$HOME/scroll.py" "$mode" "$out"; exit; }
 draw() {
   printf '\033[2J\033[H'
   case $mode in
@@ -67,6 +69,81 @@ while IFS= read -r -n1 -d '' ch; do
   else buf+=$ch; fi
   draw
 done
+"""
+
+
+SCROLL = r"""
+# Like Claude Code with a long draft: a 40-column box shows 3 rows of the text, wrapped at 36
+# columns and scrolled to keep the text cursor in view, under "↑ N more" / over "↓ N more"
+# borders. Ctrl-A goes to the first row, Down one row on, Ctrl-E to the end, Enter submits.
+# scrollswap turns a hidden "keep" into "wipe" when Ctrl-A arrives, like an edit fv did not make.
+import os, select, sys, termios, tty
+mode, out = sys.argv[1], sys.argv[2]
+buf, cur, top = '', -1, 0
+fd = sys.stdin.fileno()
+tty.setraw(fd)
+def rows():
+    lines, line = [], ''
+    for w in buf.split(' '):
+        if not line:
+            line = w
+        elif len(line) + 1 + len(w) <= 36:
+            line += ' ' + w
+        else:
+            lines.append(line)
+            line = w
+    return lines + [line]
+def rule(label=''):
+    return label + '\u2500' * (40 - len(label))
+def draw():
+    global cur, top
+    lines = rows()
+    n = len(lines)
+    if cur < 0 or cur >= n:
+        cur = n - 1
+    top = min(top, cur)
+    top = max(top, cur - 2) if n > 3 else 0
+    o = [rule('\u2500\u2500\u2500 \u2191 %d more ' % top if top else '')]
+    for i in range(top, min(top + 3, n)):
+        o.append(('\u276f\xa0' if i == 0 else '  ') + lines[i])
+    o.append(rule('\u2500\u2500\u2500 \u2193 %d more ' % (n - top - 3)) if top + 3 < n else rule())
+    o.append('  footer')
+    col = 3 + len(lines[cur]) if cur == n - 1 else 3
+    sys.stdout.write('\x1b[2J\x1b[H' + '\r\n'.join(o) + '\x1b[%d;%dH' % (2 + cur - top, col))
+    sys.stdout.flush()
+draw()
+pending = b''
+while True:
+    if not select.select([fd], [], [], 0.1)[0]:
+        continue
+    data = pending + os.read(fd, 65536)
+    pending = b''
+    text = data.decode('utf-8', 'replace')
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == '\x1b':
+            if text[i:i + 3] == '\x1b[B':
+                cur = min(cur + 1, len(rows()) - 1)
+            i += 3
+            continue
+        if ch in '\r\n':
+            with open(out, 'a') as f:
+                f.write(buf + '\n')
+            buf = ''
+        elif ch == '\x01':
+            cur, top = 0, 0
+            if mode == 'scrollswap':
+                buf = buf.replace('keep', 'wipe')
+        elif ch == '\x05':
+            cur = -1
+        elif ch == '\x7f':
+            buf = buf[:-1]
+        else:
+            buf += ch
+            cur = -1
+        i += 1
+    draw()
 """
 
 
@@ -164,6 +241,7 @@ class FvCase(unittest.TestCase):
         agent = self.home / 'agent'
         agent.write_text(AGENT)
         agent.chmod(0o755)
+        (self.home / 'scroll.py').write_text(SCROLL)
         # alpha: Claude Code (session file + transcript); beta: Codex; gamma: no agent at all.
         self.new('alpha', 'claude', 'claude', claude='sid-alpha')
         self.new('beta', 'codex', 'codex')
@@ -543,7 +621,7 @@ class SendTests(FvCase):
         rc, out = self.fv('send', 'alpha', 'explain', '--queue')
         self.assertEqual(rc, 0, out)
         self.assertEqual(self.typed('alpha'), 'explain --queue\n')
-        self.new('delta', 'claude', 'claude', claude='sid-delta', state='working')
+        self.new('delta', 'busy', 'claude', claude='sid-delta', state='working')
         self.assertIn('delta is busy', self.fv('send', 'delta', 'x', '--queue')[1])
         self.assertIn('Unknown option --now', self.fv('send', '--now', 'delta', 'x')[1])
         rc, out = self.fv('send', '--queue', '--', 'delta', '--literally')
@@ -807,6 +885,20 @@ class SendTests(FvCase):
         self.assertEqual(rc, 0, out)
         self.assertIn('went back into the input box', out)
 
+    def test_a_long_draft_is_read_back_whole_before_enter(self):
+        text = 'Please keep the file. ' + ' '.join('Filler sentence number %d goes here.' % i for i in range(1, 15))
+        self.new('long', 'scroll', 'claude')
+        rc, out = self.fv('send', 'long', text)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.typed('long'), text + '\n')
+        # A hidden word that changes while fv reads it back: Enter is held.
+        self.new('swap', 'scrollswap', 'claude')
+        rc, out = self.fv('send', 'swap', text)
+        self.assertEqual(rc, 1)
+        self.assertIn('could not read back all of the long text', out)
+        self.assertIn('Enter was not pressed', out)
+        self.assertEqual(self.typed('swap', wait=0.5), '')
+
     def test_stop_refuses_unless_a_turn_is_running(self):
         rc, out = self.fv('stop', 'alpha')                      # board says done
         self.assertEqual(rc, 1)
@@ -997,14 +1089,23 @@ class UnitTests(unittest.TestCase):
         self.assertIn('half-typed', sp(rows, 'claude'))
         # The tail must be the end of the typed text, and the rest must fill about 12 rows.
         self.assertIn('exactly the text', sp(rows, 'claude', typed=text + ' More.'))
-        self.assertIn('exactly the text', sp(rows, 'claude', typed=text.replace('harmless', 'harmless ' + 'extra ' * 8)))
-        self.assertIn('exactly the text', sp(rows, 'claude', typed=text.split('Ignore this filler sentence number 4.')[1]))
         self.assertIn('exactly the text', sp(rows, 'claude', typed='filler sentence number 12.'))
         # A scrolled box whose bottom is also cut off ("↓ N more") is not accepted.
         cut = rows[:5] + ['─── ↓ 3 more ' + '─' * 30, '  footer']
         self.assertIn('not on screen', sp(cut, 'claude', typed=text))
-        self.assertEqual(self.fv.wrapped_rows('aa bb cc', 5), 2)
-        self.assertEqual(self.fv.wrapped_rows('aa bb cc', 4), 3)
+        # The screen check proves only the end; fv send reads the hidden rows back (whole_draft).
+        self.assertIsNone(sp(rows, 'claude', typed='other words first. ' + text.split('number 9. ')[1]))
+        flat = [self.fv.plain(r) for r in rows]
+        self.assertEqual(self.fv.box_window(flat), (12, [2, 3, 4], 0))
+        mid = ['\u2500\u2500\u2500 \u2191 3 more \u2500\u2500', '  b', '  c', '\u2500\u2500 \u2193 9 more \u2500', '  footer']
+        self.assertEqual(self.fv.box_window(mid), (3, [1, 2], 9))
+        # A selected numbered choice framed by rules is not a prompt line.
+        menu = ['\u2500' * 20, '\u276f 1. Allow once', '\u2500' * 20, '  footer \xb7 esc to interrupt']
+        # Claude Code's own prompt glyph is followed by a no-break space, so typed "1." is a prompt.
+        self.assertEqual(self.fv.composer(['\u2500' * 20, '\u276f\xa01. fix it', '\u2500' * 20], 'claude'), [1])
+        self.assertIsNone(self.fv.composer(menu, 'claude'))
+        self.assertIsNone(self.fv.box_window(menu))
+        self.assertIn('Esc would answer it', self.fv.turn_running(menu))
 
     def test_cells_and_cursor(self):
         self.assertEqual(self.fv.cells('ab\u754ce\u0301'), 5)
