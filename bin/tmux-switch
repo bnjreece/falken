@@ -3,7 +3,7 @@
 # Bound to Opt-s (primary) and C-a Tab (fallback). Runs inside `tmux display-popup -E`.
 #   ↑/↓ move · type to filter · Enter jump · Ctrl-X kill (confirm) · Esc cancel
 # Modes: --list (emit rows, used by fzf reload) · --kill <sess> (confirm+kill) · default (interactive)
-# Sort: ✋ needs (longest-waiting first) → ● working → ✓ done → ○ idle → ■ wrapped.
+# Sort matching rows by orchestrator first, then SP-1 track, then state and wait time.
 # bash 3.2 safe (no mapfile / no declare -A).
 set -uo pipefail
 self="$0"
@@ -24,7 +24,9 @@ list() {
   tcol=$'\033[38;5;230m'; [ "$FELDD" = live ] || tcol=$'\033[38;5;240m'  # dim Track badges when SP-1 isn't driven
   R=$'\033[38;5;167m'; G=$'\033[38;5;78m'; D=$'\033[38;5;178m'   # done = amber (review me)
   Y=$'\033[38;5;180m'; W=$'\033[38;5;240m'; DIM=$'\033[2m'; RST=$'\033[0m'
-  while IFS= read -r s; do
+  local harness role label tag metadata tie
+  metadata="$(dirname "$(readlink -f "$self")")/../scripts/switcher-sessions"
+  while IFS=$'\t' read -r harness role s; do
     [ -n "$s" ] || continue
     st="idle"; age=0; tracked=0; f="$dir/$s"
     if [ -f "$f" ]; then
@@ -45,11 +47,30 @@ list() {
     mark=""; [ "$s" = "$cur" ] && mark=" ${DIM}←here${RST}"
     tb=$(awk -F'\t' -v x="$s" '$2==x{print $1; exit}' "$HOME/.claude/agent-tracks" 2>/dev/null)
     badge=""; [ -n "$tb" ] && badge="$tcol"" [$tb]"$'\033[0m'   # SP-1 Track LED 1-4 (dim when feldd-cc offline)
-    disp=$(printf '%s%s %s%s  %-4s  %s%s%s%s%s' "$col" "$icon" "$lab" "$RST" "$wait" "$col" "$s" "$RST" "$badge" "$mark")
-    if [ -n "$tb" ]; then grp=0; key="$tb"; else grp=1; key="$rk"; fi   # SP-1-tracked pinned to top, in track order
-    printf '%d\t%d\t%d\t%s\t%s\n' "$grp" "$key" "$age" "$disp" "$s"
-  done < <(tmux list-sessions -F '#{session_name}' 2>/dev/null) \
-    | sort -t "$(printf '\t')" -k1,1n -k2,2n -k3,3nr | cut -f4,5
+    case "$harness" in
+      claude) label='Claude Code' ;; codex) label=Codex ;; copilot) label='GitHub Copilot' ;; *) label=Unknown ;;
+    esac
+    tag=""; [ "$role" = orch ] && tag="Orchestrator "
+    if [ "${FALKEN_SWITCH_NARROW:-0}" = 1 ]; then
+      case "$harness" in claude) label=Claude ;; copilot) label=Copilot ;; esac
+      [ "$role" = orch ] && tag="ORCH "
+      disp=$(printf '%s%s%s %s%s %s %s%s%s%s' "$col" "$icon" "$RST" "$tag" "$label" "$st" "$s" "${wait:+ $wait}" "$badge" "$mark")
+    else
+      disp=$(printf '%s%s %s%s  %-4s  %s%s  %s%s%s%s%s' "$col" "$icon" "$lab" "$RST" "$wait" "$tag" "$label" "$col" "$s" "$RST" "$badge" "$mark")
+    fi
+    if [ "$role" = orch ]; then
+      grp=-1; key=0
+    elif [ -n "$tb" ]; then
+      grp=0; key="$tb"
+    else
+      grp=1; key="$rk"
+    fi
+    # Historically sort broke equal numeric keys on the original switcher row.
+    # Keep that order independent of the harness label and phone layout.
+    printf -v tie '%s%s %s%s  %-4s  %s%s%s%s%s' "$col" "$icon" "$lab" "$RST" "$wait" "$col" "$s" "$RST" "$badge" "$mark"
+    printf '%d\t%d\t%d\t%s\t%s\t%s\n' "$grp" "$key" "$age" "$tie" "$disp" "$s"
+  done < <("$metadata") \
+    | sort -t "$(printf '\t')" -k1,1n -k2,2n -k3,3nr -k4,4 | cut -f5,6
 }
 
 case "${1:-}" in
@@ -145,6 +166,7 @@ if [ -f "$HOME/.claude/feldd-status" ]; then
     *)        FSTAT=$'\033[38;5;240m○ feldd-cc offline\033[0m' ;;
   esac
 fi
+export FALKEN_SWITCH_NARROW="$NARROW"
 if [ "$NARROW" = 1 ]; then
   FOOTER=$'\033[1mF A L K E N\033[0m'   # one line: block letters render broken at phone font sizes
   HDR='⏎ jump · ^F filter · ^W wrap · ^X kill'

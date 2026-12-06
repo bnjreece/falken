@@ -12,6 +12,12 @@ When you're driving a dozen-plus coding-agent sessions across projects, the hard
 - **Quick keys** — jump to the next session that needs you, cycle the done pile, wrap/unwrap, help — all one chord.
 - **SP-1 LED integration (optional)** — mirror your Claude Code sessions onto a hardware controller: blink-cadence LEDs (needs = fast blink, working = pulse, done = solid, wrapped = off), Track buttons to jump between sessions, faders for fleet autopilot. See [`FELDD-CC-INTEGRATION.md`](FELDD-CC-INTEGRATION.md).
 
+## Recognizing a session
+
+The switcher pins the designated orchestrator first when it matches the current search and state filter. Other sessions keep their track and urgency order. Each row shows the harness of the session’s active pane. On a phone, a row such as `■ ORCH Codex wrapped planning` identifies the coordinator, its harness and its parked state before the session name. The wide layout spells out Orchestrator, Claude Code and GitHub Copilot. Unknown means Falken could not identify a supported foreground harness. These labels use live pane and process metadata and carry no permission to send input.
+
+Use `fv orchestrator` to find the coordinator and `fv status` to see its role alongside other sessions. By default a session named exactly `orchestrator` has the role. Use `fv orchestrator set NAME` to designate any exact live session, or `fv orchestrator clear` to leave the role vacant. An explicit designation follows a rename and expires when the session closes. Its replacement needs a new designation. The setting belongs to the running tmux server. Designation and discovery leave wrapped sessions parked.
+
 ## How it works
 
 Falken is a handful of small, fast shell scripts plus thin Claude Code, Codex and Copilot CLI hook adapters — no daemon required for the core (the LED integration is a separate, optional driver).

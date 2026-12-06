@@ -441,7 +441,9 @@ class StatusReadTests(FvCase):
             self.assertEqual(rc, 0, out)
             self.assertTrue(out.startswith('QUEUED:'), (state, out))
             self.assertEqual(self.typed(name), 'more\n', state)
-            self.assertIn('%s - working' % name, self.fv('status')[1])
+            # The busy footer guards sends even while the switcher and FV keep a parked session wrapped.
+            display = 'wrapped' if state == 'wrapped' else 'working'
+            self.assertIn(f'{name} - {display}', self.fv('status')[1])
             rc, out = self.fv('wait', name, '0')
             self.assertTrue(out.startswith('RUNNING:'), (state, out))
             rc, out = self.fv('stop', name)
@@ -1360,7 +1362,7 @@ class UnitTests(unittest.TestCase):
     def test_codex_needs_user_input_without_screen_capture(self):
         fv = self.fv
         with tempfile.TemporaryDirectory() as board, mock.patch.object(fv, 'BOARD', board), \
-                mock.patch.object(fv, 'panes', return_value={'dev': {'pane': '%1', 'pid': 10}}), \
+                mock.patch.object(fv, 'panes', return_value={'dev': {'pane': '%1', 'pid': 10, 'command': 'codex'}}), \
                 mock.patch.object(fv, 'agent_pid', return_value=('codex', 'rollout-example.jsonl', 10)), \
                 mock.patch.object(fv, 'ps_table', return_value={}), \
                 mock.patch.object(fv, 'phone_client', return_value=(None, None)), \

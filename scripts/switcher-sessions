@@ -1,0 +1,12 @@
+#!/usr/bin/env python3
+"""List raw selector keys and display-only metadata for the local tmux switcher."""
+from pathlib import Path
+from runpy import run_path
+
+fv = run_path(str(Path(__file__).resolve().parents[1] / 'bin' / 'fv'))
+panes = fv['panes']()
+if panes:
+    coordinator = fv['orchestrator_name'](panes)
+    table = fv['ps_table']()
+    for name, pane in panes.items():
+        print(fv['display_harness'](pane, table), 'orch' if name == coordinator else '-', name, sep='\t')

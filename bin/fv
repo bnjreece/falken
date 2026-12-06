@@ -203,6 +203,56 @@ def panes():
     return found
 
 
+ORCHESTRATOR_OPTION = '@falken-orchestrator'
+
+
+def orchestrator_name(ps):
+    """A server-local session ID survives renames and expires when the session closes."""
+    value = tmux('show-options', '-sqv', ORCHESTRATOR_OPTION)
+    if value is None:
+        return None
+    value = value.strip()
+    if not value:
+        return 'orchestrator' if 'orchestrator' in ps else None
+    return next((name for name, pane in ps.items() if pane.get('sid') == value), None)
+
+
+def cmd_orchestrator(args):
+    ps = panes()
+    if not args:
+        name = orchestrator_name(ps) if ps else None
+        return 'Orchestrator: ' + name if name else 'No orchestrator designated.'
+    if args == ['clear']:
+        tmux('set-option', '-s', ORCHESTRATOR_OPTION, 'none', check=True)
+        return 'Orchestrator designation cleared.'
+    if len(args) >= 2 and args[0] == 'set':
+        name = ' '.join(args[1:])
+        pane = ps.get(name)
+        if not pane or pane['twin'] or not re.fullmatch(r'\$[0-9]+', pane['sid']):
+            raise Refuse('Use the exact name of one live session from fv status.')
+        tmux('set-option', '-s', ORCHESTRATOR_OPTION, pane['sid'], check=True)
+        return 'Orchestrator: ' + name
+    raise Refuse('Usage: fv orchestrator [set NAME | clear]')
+
+
+def display_harness(p, table):
+    """Display only. Identify the foreground root, including a provider's runtime launcher."""
+    if p.get('twin'):
+        return 'unknown'
+    fg = set(foreground(p.get('tty', ''), table)) & descendants(p.get('pid'), table)
+    roots = [pid for pid in fg if table[pid][0] not in fg]
+    if fg:
+        if len(roots) != 1:
+            return 'unknown'
+        cmd = program(table[roots[0]][1])
+    else:
+        # tmux can identify a native foreground executable even when ps is unavailable.
+        cmd = program(p.get('command', ''))
+    if cmd in ('codex.js', 'copilot.js'):
+        cmd = cmd[:-3]
+    return cmd if cmd in AGENTS else 'unknown'
+
+
 def board_state(name, now=None, *, missing='idle'):
     """(state, age) for display: expire old questions. Waits can require a known state."""
     st, age = board_raw(name, now)
@@ -1236,22 +1286,31 @@ def cmd_status(args):
         return 'No tmux sessions are running.'
     table = ps_table()
     _, on_screen = phone_client(table)
+    coordinator = orchestrator_name(ps)
     rows = []
     for name, p in ps.items():
         kind, path = agent_of(p, table)
+        harness = display_harness(p, table)
         title = reply = note = age = None
         if kind == 'codex':
             st, title, reply, note = codex_summary(name, path)
         elif kind == 'unknown':
-            st, note = 'unknown', 'FV cannot identify the foreground program. Check the session on the host.'
+            st = 'unknown'
+            hook_state, hook_age = board_state(name)
+            if harness in AGENTS and hook_state == 'needs':
+                st, age = hook_state, hook_age
+            note = ('FV cannot verify the active conversation.' if harness in AGENTS
+                    else 'FV cannot identify the foreground program.') + ' Check the session on the host.'
         else:
             st, age = live_state(name, path, p['pane'])
             if path and left() > 8:
                 turn = last_turn(path)
                 if turn:
                     title, reply = turn[0], turn[2] or turn[5]
+        if st != 'wrapped' and board_raw(name)[0] == 'wrapped':
+            st, age = 'wrapped', None
         rows.append((ORDER.get(st, 5), -(age or 0) if st == 'needs' else (age or 0), name,
-                     st, age, kind, title, reply, note))
+                     st, age, kind, harness, title, reply, note))
     rows.sort()
     counts = {}
     for r in rows:
@@ -1261,10 +1320,11 @@ def cmd_status(args):
         if counts.get(st):
             head += ' %s: %s.' % (SAY[st].capitalize(), ', '.join(counts[st]))
     out = [head]
-    for _, _, name, st, age, kind, title, reply, note in rows:
+    for _, _, name, st, age, kind, harness, title, reply, note in rows:
         bits = [name, SAY.get(st, st) + (' for ' + human(age) if age is not None else '')]
-        if kind != 'shell':
-            bits.append(kind)
+        bits.append(harness if harness in AGENTS else 'unknown harness')
+        if name == coordinator:
+            bits.append('orchestrator')
         if name == on_screen:
             bits.append('on your screen')
         if title:
@@ -1974,7 +2034,9 @@ Run ~/bin/fv on the host over background SSH. No tmux attachment or screen switc
 Start with ~/bin/fv status. Use the exact session name it prints for every command.
 If the target is unclear, ask which session the user means.
 
-  fv status                         list sessions, state and latest available reply
+  fv status                         list sessions, state, harness, orchestrator and latest reply
+  fv orchestrator                   find the coordinator without waking it
+  fv orchestrator set NAME | clear  designate an exact live session or remove its role
   fv read NAME [--full]             read the latest conversation text
   fv send NAME 'TEXT'               give the user's prompt to Claude Code or Codex
   fv send --queue NAME 'TEXT'       queue behind current work when asked
@@ -2015,7 +2077,7 @@ def cmd_logs(args):
 
 def main(argv):
     global TRACE_COMMAND
-    cmds = {'status': cmd_status, 'read': cmd_read, 'send': cmd_send, 'wait': cmd_wait, 'switch': cmd_switch,
+    cmds = {'orchestrator': cmd_orchestrator, 'status': cmd_status, 'read': cmd_read, 'send': cmd_send, 'wait': cmd_wait, 'switch': cmd_switch,
             'stop': cmd_stop, 'clear': cmd_clear, 'logs': cmd_logs}
     cmd = argv[0] if argv else 'help'
     TRACE_COMMAND = cmd if cmd in cmds or cmd == 'help' else 'other'
