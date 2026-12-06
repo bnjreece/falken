@@ -111,6 +111,18 @@ class SessionIndicatorTests(unittest.TestCase):
                 self.call(FV, 'orchestrator', 'clear')
                 self.assertEqual(list(self.rows(narrow)), ordinary)
 
+    def test_unreadable_process_list_keeps_sessions_selectable(self):
+        for name, program in [('design', 'claude'), ('planning', 'codex'), ('tools', 'copilot')]:
+            self.session(name, program, 'wrapped')
+        self.call(FV, 'orchestrator', 'set', 'planning')
+        with self.processes.open('ab') as f:
+            f.write(b'99 1 99 99 tty99 bad-\xff\n')
+        for narrow in (False, True):
+            rows = self.rows(narrow)
+            self.assertEqual(list(rows), ['planning', 'design', 'tools'])
+            self.assertTrue(all('Unknown' in display for display in rows.values()))
+            self.assertIn('ORCH ' if narrow else 'Orchestrator ', rows['planning'])
+
     def test_codex_launcher_needing_input_is_listed_without_claiming_thread_ownership(self):
         self.session('planning', 'node /example/bin/codex.js', 'needs')
         self.call(FV, 'orchestrator', 'set', 'planning')

@@ -340,7 +340,7 @@ def ps_table():
     try:
         out = subprocess.run(['ps', '-A', '-o', 'pid=,ppid=,pgid=,tpgid=,tty=,command='], capture_output=True,
                              text=True, timeout=cap()).stdout
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, UnicodeDecodeError, subprocess.TimeoutExpired):
         log_event('process-list-unavailable')
         return {}
     if not out.strip():
