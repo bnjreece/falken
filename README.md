@@ -48,11 +48,13 @@ ln -s ~/falken/bin/* ~/bin/          # put the scripts on your PATH
 ~/falken/scripts/install-agent-guide
 ```
 
+If you installed the earlier combined guide, run `scripts/install-agent-guide` once from the updated checkout and start a fresh harness session. The installer adds the session guide and keeps the voice agent’s existing guide path.
+
 Then wire the tmux keybinds + status line into `~/.tmux.conf`, and the Claude hook into `~/.claude/settings.json`. Codex hooks are injected by `codex-falken` only for `xsd` sessions, and Copilot CLI hooks only for sessions started through `copilot-falken`, as `ghsd` does (`copilot-plugin/` stays in the clone; it is not linked into `~/bin`). [`FALKEN.md`](FALKEN.md) has the full design log.
 
 ## First session
 
-Start a fresh Claude Code or Codex session in any project and ask, “Using Falken, how do I check a session without waking it?” Both harnesses discover the same [operating guide](skills/falken-voice/SKILL.md). The installer links it under the user's Claude Code and Codex skills directories and preserves existing custom skills. Pulling a reviewed update into the same checkout updates both links.
+Start a fresh Claude Code or Codex session in any project and ask, “Using Falken, how do I check a session without waking it?” Both harnesses discover the same [Falken session guide](skills/falken-sessions/SKILL.md). Ordinary chat and agent work use the provider’s native tools. Use Falken when operating its board or a named Falken session. Dictation into a chat follows the same routing as typing. The installer links the guides for both harnesses and preserves existing custom skills.
 
 For an external voice agent with SSH command access, set its Falken instructions to read `~/.agents/skills/falken-voice/SKILL.md` on the host when asked to operate a session. Then try “Read the latest reply from NAME.” The phone client needs that host connection and instruction. It can run `~/bin/fv help` to check which actions the installed release supports. On a fresh host, configure the private blocked-word list described above before enabling sends.
 
