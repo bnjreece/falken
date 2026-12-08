@@ -174,7 +174,7 @@ export FALKEN_SWITCH_NARROW="$NARROW" FALKEN_SWITCH_COLS="$COLS"
 if [ "$NARROW" = 1 ]; then
   FOOTER=$'\033[1mF A L K E N\033[0m'   # one line: block letters render broken at phone font sizes
   HDR='⏎ jump · ^F filter · ^W wrap · ^X kill'
-  BORDER=none; PADOPT=--padding=1,1,1,1   # a column and a row of air in place of the frame
+  BORDER=none; PADOPT=--padding=1,0       # leave the phone's horizontal space for the columns
 else
   FOOTER="$W1"$'\n'"$W2"$'\n'"$W3"
   HDR='↑↓ move · search · ^F all/active/dormant · f:… ⏎ custom filter · ⏎ jump · ^W wrap · ^X kill · esc'
