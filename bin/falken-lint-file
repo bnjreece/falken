@@ -28,7 +28,7 @@ def main():
         eslint = directory / "node_modules/.bin/eslint"
         if eslint.is_file() and os.access(eslint, os.X_OK):
             result = subprocess.run([str(eslint), str(path)], cwd=directory,
-                                    env=command_environment(root), stdin=subprocess.DEVNULL,
+                                    env=command_environment(), stdin=subprocess.DEVNULL,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if result.returncode == 1:
                 print("Falken: ESLint reported findings for the edited file.", file=sys.stderr)

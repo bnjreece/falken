@@ -15,7 +15,7 @@
 payload=$(/bin/cat)
 script=$(/usr/bin/python3 -I -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$0") || exit 0
 bindir=${script%/*}
-PATH=$(printf '%s' "$payload" | /usr/bin/python3 -I "$bindir/../scripts/falken_repo.py" --hook-path) || PATH=/usr/bin:/bin
+PATH=$(/usr/bin/python3 -I "$bindir/../scripts/falken_repo.py" --hook-path) || PATH=/usr/bin:/bin
 export PATH
 ev=$(printf '%s' "$payload" | grep -o '"hook_event_name":"[^"]*"' | head -1 | cut -d'"' -f4)
 sess=$(tmux display -pt "$TMUX_PANE" '#{session_name}' 2>/dev/null) || exit 0

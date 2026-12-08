@@ -55,8 +55,8 @@ exec "$@"
     def allow(self, **grants):
         self.policy.write_text(json.dumps({str(self.repo): grants}))
 
-    def run_tool(self, name, *args, payload=None, **env):
-        return subprocess.run([str(BIN / name), *map(str, args)], cwd=self.repo, env=dict(self.env, **env),
+    def run_tool(self, name, *args, payload=None, cwd=None, **env):
+        return subprocess.run([str(BIN / name), *map(str, args)], cwd=cwd or self.repo, env=dict(self.env, **env),
                               input=json.dumps(payload or {}, separators=(",", ":")),
                               capture_output=True, text=True, timeout=15)
 
@@ -126,6 +126,38 @@ exec "$@"
                 (self.repo / ".env.local").write_text("FIXTURE=op://test/entry/field\n" + line + "\n")
                 self.assertEqual(self.verify().returncode, 3)
                 self.assertFalse((self.home / "op-runs").exists())
+
+    def test_hook_utilities_never_come_from_another_checkout(self):
+        nested = self.repo / "nested"
+        sibling = self.home / "sibling"
+        for root in (nested, sibling):
+            (root / ".git").mkdir(parents=True)
+        (sibling / "sitecustomize.py").write_text(
+            "from pathlib import Path\n(Path.home() / 'selected').touch()\n")
+        paths = []
+        for root in (self.repo, nested, sibling):
+            directory = root / "bin"
+            directory.mkdir()
+            self.fake(directory / "tmux", 'echo selected >> "$HOME/selected"')
+            paths.append(str(directory))
+        linked = self.home / "host-bin"
+        linked.mkdir()
+        (linked / "tmux").symlink_to(sibling / "bin/tmux")
+        paths.append(str(linked))
+        state = self.home / ".claude/agent-state/sample"
+        for provider in ("claude", "codex", "copilot"):
+            args = ["UserPromptSubmit"] if provider == "copilot" else []
+            data = {"hook_event_name": "UserPromptSubmit", "cwd": str(nested),
+                    "session_id": "sample", "timestamp": 1}
+            for prefix in paths:
+                with self.subTest(provider=provider, directory=prefix):
+                    if state.exists():
+                        state.unlink()
+                    result = self.run_tool(provider + "-state-hook", *args, cwd=nested, payload=data,
+                                           PATH=prefix + ":" + self.env["PATH"], PYTHONPATH=str(sibling))
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertFalse((self.home / "selected").exists())
+                    self.assertEqual(state.read_text().strip(), "working")
 
     def test_both_native_hooks_enforce_approval_and_surface_fixed_results(self):
         state = self.home / ".claude/agent-state/sample"

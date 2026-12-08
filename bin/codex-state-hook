@@ -6,7 +6,7 @@
 payload=$(/bin/cat)
 script=$(/usr/bin/python3 -I -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$0") || exit 0
 bindir=${script%/*}
-PATH=$(printf '%s' "$payload" | /usr/bin/python3 -I "$bindir/../scripts/falken_repo.py" --hook-path) || PATH=/usr/bin:/bin
+PATH=$(/usr/bin/python3 -I "$bindir/../scripts/falken_repo.py" --hook-path) || PATH=/usr/bin:/bin
 export PATH
 
 field() {
@@ -50,7 +50,7 @@ cap=3
 state_write() {
   # Serialize with state-sync's capacity-error reconciliation. A failure must
   # leave the last known state intact, never fall back to an unlocked write.
-  "$(dirname "$0")/tmux-state-sync" --write-state "$sess" "$1"
+  "$bindir/tmux-state-sync" --write-state "$sess" "$1"
 }
 
 tool_open() {
@@ -152,7 +152,7 @@ case "$ev" in
         exit 2 ;;
     esac ;;
   SessionEnd)
-    "$(dirname "$0")/tmux-state-sync" --remove-state "$sess"
+    "$bindir/tmux-state-sync" --remove-state "$sess"
     rm -f "$tries_file" "$red_file" "$verifying_file" 2>/dev/null
     tool_clear ;;
 esac

@@ -353,7 +353,7 @@ def main():
         return   # every observed payload has both
     if sent > time.time_ns():
         return   # Copilot stamps on this clock before the hook runs: a later time would hide a Ctrl+C
-    os.environ['PATH'] = host_path(text(payload, 'cwd'))
+    os.environ['PATH'] = host_path()
     session = tmux_session(pane)
     if not session or '/' in session or '\n' in session or session in ('.', '..'):
         return

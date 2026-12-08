@@ -71,7 +71,7 @@ def main(root_arg):
     if not checks:
         return 0 if prototype else 3
 
-    env = command_environment(root)
+    env = command_environment()
     npm = shutil.which("npm", path=env["PATH"])
     if not npm:
         return 3

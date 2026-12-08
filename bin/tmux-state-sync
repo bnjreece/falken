@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3 -I
 """Seed/prune the board and reconcile two turn endings that fire no hook.
 
 Codex: only a terminal capacity error immediately followed by Codex's empty

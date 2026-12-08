@@ -321,12 +321,12 @@ def interrupted_at(path, since):
     return None
 
 
-def live_state(name, path, pane=None, now=None, *, missing='idle'):
+def live_state(name, path, pane=None, now=None):
     """board_state(), except that a board still saying working after the turn was interrupted
     reads as stopped, aged from the interrupt, unless PANE's screen shows a turn running; and a
     board saying idle, done or wrapped reads as working while PANE's screen shows a turn running."""
     now = now if now is not None else time.time()
-    st, age = board_state(name, now, missing=missing)
+    st, age = board_state(name, now)
     if st == 'working' and age is not None:
         when = interrupted_at(path, now - age)
         if when is not None and not (pane and footer_running(viewport(pane))):
@@ -667,8 +667,8 @@ def transcript_path(session_id):
     return max(hits, key=os.path.getmtime) if hits else None
 
 
-def agent_of(p, table):
-    kind, transcript, _ = agent_pid(p, table)
+def agent_of(p, table, *, claude_transcript=True):
+    kind, transcript, _ = agent_pid(p, table, claude_transcript=claude_transcript)
     # tmux's command hint can suppress a screen fallback. Only agent_pid may
     # identify a thread or authorize input.
     if kind in ('shell', 'unknown'):
@@ -680,7 +680,7 @@ def agent_of(p, table):
     return kind, transcript
 
 
-def agent_pid(p, table):
+def agent_pid(p, table, *, claude_transcript=True):
     """agent_of(), plus the agent's pid (None for a shell).
 
     ('claude', transcript or None) | ('codex', None) | ('copilot', None) | ('shell', None).
@@ -714,7 +714,7 @@ def agent_pid(p, table):
         return 'shell', None, None
     if kind == 'codex' and genuine(pid, kind):
         return kind, codex_files(pid)[1], pid
-    return kind, (transcript_path(info['sessionId']) if info else None), pid
+    return kind, (transcript_path(info['sessionId']) if claude_transcript and info else None), pid
 
 
 def resolve(name, names, strict):
@@ -1297,7 +1297,7 @@ def cmd_status(args):
     coordinator = orchestrator_name(ps)
     rows = []
     for name, p in ps.items():
-        kind, path = agent_of(p, table)
+        kind, path = agent_of(p, table, claude_transcript=details)
         harness = display_harness(p, table)
         title = reply = note = age = None
         if kind == 'codex':
@@ -1309,10 +1309,11 @@ def cmd_status(args):
                 st, age = hook_state, hook_age
             note = ('FV cannot verify the active conversation.' if harness in AGENTS
                     else 'FV cannot identify the foreground program.') + ' Check the session on the host.'
+        elif not details:
+            st, age = board_state(name, missing='unknown')
         else:
-            st, age = live_state(name, path, p['pane'] if details else None,
-                                 missing='idle' if details else 'unknown')
-            if details and path and left() > 8:
+            st, age = live_state(name, path, p['pane'])
+            if path and left() > 8:
                 turn = last_turn(path)
                 if turn:
                     title, reply = turn[0], turn[2] or turn[5]
@@ -2062,7 +2063,7 @@ If the target is unclear, ask which session the user means.
   fv logs                           recent host-side calls, timing and last recorded step
   fv help                           show these instructions
 
-Status uses recorded state without capturing panes. Claude's recorded state can lag its terminal.
+Default status reads Claude's board state, which can lag after an interrupt. It never captures panes.
 Use fv read NAME for one conversation, or fv status --details for details across all sessions.
 
 Send the user's words once. For quotes or shell syntax, pass the text on stdin using a quoted

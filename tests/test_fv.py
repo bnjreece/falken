@@ -392,7 +392,17 @@ class StatusReadTests(FvCase):
         self.append(self.chain('user', 'write a long story', timestamp=iso(time.time() - 59)),
                     self.chain('assistant', say('Once upon'), timestamp=iso(time.time() - 50)),
                     self.chain('user', '[Request interrupted by user]', timestamp=iso(time.time() - 40)))
-        self.assertIn('alpha - stopped (interrupted) for', self.fv('status')[1])
+        fv = self.in_process()
+        def guard_transcript_open(path, *args, **kwargs):
+            if Path(path) == self.transcript:
+                self.fail('Compact status opened a Claude transcript')
+            return open(path, *args, **kwargs)
+
+        with mock.patch.object(fv, 'transcript_path', side_effect=AssertionError('Claude transcript lookup')), \
+                mock.patch.object(fv, 'open', guard_transcript_open, create=True), \
+                mock.patch.object(fv, 'viewport', side_effect=AssertionError('implicit viewport')):
+            self.assertIn('alpha - working', fv.cmd_status([]))
+        self.assertIn('alpha - stopped (interrupted) for', self.fv('status', '--details')[1])
         self.assertIn('alpha is stopped (interrupted)', self.fv('read', 'alpha')[1])
         t = time.time()
         self.assertIn('alpha is stopped', self.fv('wait', 'alpha')[1])
@@ -443,7 +453,7 @@ class StatusReadTests(FvCase):
             {'type': 'user', 'timestamp': datetime.fromtimestamp(time.time() - 30, timezone.utc).isoformat(),
              'message': {'role': 'user', 'content': '[Request interrupted by user]'}}) + '\n')
         self.new('delta', 'busy', 'claude', claude='sid-delta', state='working')
-        self.assertIn('delta - stopped (interrupted)', self.fv('status')[1])
+        self.assertIn('delta - working', self.fv('status')[1])
         self.assertIn('delta - working', self.fv('status', '--details')[1])
         rc, out = self.fv('send', 'delta', 'more')
         self.assertIn('delta is busy', out)
@@ -1025,7 +1035,7 @@ class SendTests(FvCase):
         rc, out = self.fv('stop', 'delta')
         self.assertEqual(rc, 0, out)
         self.assertEqual(out, 'STOPPED: the current turn in delta. The session is still open.')
-        self.assertIn('delta - stopped (interrupted)', self.fv('status')[1])
+        self.assertIn('delta - stopped (interrupted)', self.fv('status', '--details')[1])
         self.assertEqual(self.typed('delta'), 'ESC\n')
         self.assertIn('delta', self.tmux('list-sessions', '-F', '#{session_name}'))
 
@@ -1448,9 +1458,9 @@ class UnitTests(unittest.TestCase):
         fv = self.fv
         panes = {name: {'pane': pane, 'pid': pid} for name, pane, pid in
                  [('frontend', '%1', 10), ('backend', '%2', 20), ('docs', '%3', 30)]}
-        def identify(pane, table):
+        def identify(pane, table, *, claude_transcript):
             if pane['pid'] == 30:
-                return 'claude', 'doc-history', 30
+                return 'claude', 'doc-history' if claude_transcript else None, 30
             return 'codex', 'thread-' + str(pane['pid']), pane['pid']
         def history(path, *, include_text):
             return ('turn', 'completed', 'question', 'answer for ' + path)
