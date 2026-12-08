@@ -1,0 +1,9 @@
+{
+  "name": "falken-local-board",
+  "private": true,
+  "license": "MIT",
+  "scripts": {
+    "test": "python3 -m unittest discover -s tests -v",
+    "lint": "python3 -I -c \"import ast,pathlib; [ast.parse(p.read_text(), str(p)) for p in (pathlib.Path('bin/tmux-switch'), *pathlib.Path('tests').glob('*.py'))]\""
+  }
+}

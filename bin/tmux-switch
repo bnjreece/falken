@@ -1,0 +1,142 @@
+#!/usr/bin/python3 -I
+"""List and switch local tmux sessions using only tmux metadata."""
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+import unicodedata
+
+STATES = ("needs", "working", "done", "wrapped", "idle", "unknown")
+PROVIDERS = {"claude": ("Claude", "CC"), "codex": ("Codex", "CX"),
+             "copilot": ("Copilot", "GH"), "claude.exe": ("Claude", "CC"),
+             "codex.exe": ("Codex", "CX"), "copilot.exe": ("Copilot", "GH")}
+ROLE = "@falken-orchestrator"
+STATE = "@falken-board-state"
+SID = re.compile(r"\$[0-9]+")
+
+
+def tmux(*args, check=True):
+    result = subprocess.run(["tmux", "-N", *args], text=True, capture_output=True)
+    if check and result.returncode:
+        raise SystemExit("tmux could not complete the request. Check the current server and session.")
+    return result
+
+
+def name_column(name, width):
+    """Fit the name column to terminal cells, preserving the full search key separately."""
+    chars = []
+    used = 0
+    for char in name:
+        cells = 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+        if unicodedata.category(char) in ("Mn", "Me"):
+            cells = 0
+        if used + cells > width:
+            while used >= width:
+                _, prior = chars.pop()
+                used -= prior
+            return "".join(c for c, _ in chars) + "…" + " " * (width - used - 1)
+        chars.append((char, cells))
+        used += cells
+    return name + " " * (width - used)
+
+
+def sessions():
+    # Compare ids against a separate tmux enumeration. No name is used as a
+    # command, path, format string, or target. Metadata cannot create a row.
+    ids = tmux("list-sessions", "-F", "#{session_id}").stdout.splitlines()
+    designated = tmux("show-options", "-sqv", ROLE).stdout.rstrip("\n")
+    records = []
+    for index, sid in enumerate(ids):
+        if not SID.fullmatch(sid):
+            continue
+        data = tmux("display-message", "-p", "-t", sid + ":",
+                    "#{session_name}\t#{" + STATE + "}\t#{pane_current_command}", check=False)
+        if data.returncode:
+            continue  # Session closed since the enumeration.
+        fields = data.stdout.rstrip("\n").split("\t")
+        if len(fields) != 3:
+            continue
+        name, state, command = fields
+        if not name or not name.isprintable():
+            continue
+        state = state if state in STATES else "unknown"
+        provider = PROVIDERS.get(command, ("Unknown", "?"))
+        orch = sid == designated if designated else name == "orchestrator"
+        records.append((sid, name, state, provider, orch, index))
+    return sorted(records, key=lambda r: (not r[4], STATES.index(r[2]), r[5]))
+
+
+def rows(records, columns):
+    narrow = columns < 70
+    width = max(8, min(24, columns - 25)) if narrow else 24
+    for sid, name, state, provider, orch, _ in records:
+        shown = name_column(name, width)
+        role = (" ORCH" if narrow else "  Orchestrator") if orch else ""
+        suffix = "  " + name if not shown.startswith(name) else ""
+        yield sid, f"{shown}  {state:<7}  {provider[narrow]}{role}{suffix}"
+
+
+def session_id(value):
+    if not SID.fullmatch(value):
+        raise argparse.ArgumentTypeError("use a tmux session ID from --list, e.g. '$2'")
+    return value
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--list", action="store_true", help="print the board with session IDs")
+    actions.add_argument("--mark", choices=STATES, help="record a state on a session")
+    actions.add_argument("--orchestrator", action="store_true", help="pin a session on this server")
+    parser.add_argument("--session", type=session_id, help="target ID for marking or pinning (default: current)")
+    parser.add_argument("--state", choices=STATES, help="show only sessions with this state")
+    args = parser.parse_args()
+    if args.mark or args.orchestrator:
+        if args.state:
+            parser.error("--state filters the board")
+        target = args.session
+        if not target:
+            pane = os.environ.get("TMUX_PANE", "")
+            if not re.fullmatch(r"%[0-9]+", pane):
+                parser.error("outside a tmux pane, choose an explicit --session ID")
+            target = tmux("display-message", "-p", "-t", pane, "#{session_id}").stdout.strip()
+        if not SID.fullmatch(target) or tmux("has-session", "-t", target, check=False).returncode:
+            parser.error("session is unavailable")
+        if args.mark:
+            tmux("set-option", "-t", target, STATE, args.mark)
+        else:
+            tmux("set-option", "-s", ROLE, target)
+        return
+    if args.session:
+        parser.error("--session requires --mark or --orchestrator")
+    board = rows((r for r in sessions() if not args.state or r[2] == args.state),
+                 shutil.get_terminal_size().columns)
+    choices = dict(board)
+    if args.list:
+        for sid, label in choices.items():
+            print(f"{label}  {sid}")
+        return
+    if not choices:
+        return
+    env = os.environ.copy()
+    for key in ("FZF_DEFAULT_OPTS", "FZF_DEFAULT_OPTS_FILE", "FZF_DEFAULT_COMMAND"):
+        env.pop(key, None)
+    lines = "".join(sid + "\t" + label + "\n" for sid, label in choices.items())
+    pick = subprocess.run(["fzf", "--no-sort", "--reverse", "--delimiter=\t", "--with-nth=2..",
+                           "--prompt=Jump › "], input=lines, text=True, stdout=subprocess.PIPE, env=env)
+    if pick.returncode in (1, 130):
+        return
+    if pick.returncode:
+        raise SystemExit("The session picker could not open.")
+    sid, _, label = pick.stdout.removesuffix("\n").partition("\t")
+    if sid in choices and choices[sid] == label:
+        tmux("switch-client", "-t", sid)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except FileNotFoundError:
+        sys.exit("Install tmux and fzf through your approved software channel.")
