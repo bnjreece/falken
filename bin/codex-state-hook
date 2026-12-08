@@ -95,8 +95,7 @@ case "$ev" in
     state_write needs ;;
   Stop)
     tool_clear
-    cwd=$(field cwd)
-    root=$(/usr/bin/python3 -I "$bindir/../scripts/falken_repo.py" "$cwd" 2>/dev/null)
+    root=$(printf '%s' "$payload" | /usr/bin/python3 -I "$bindir/../scripts/falken_repo.py" --stop-root 2>/dev/null)
     case $? in
       0) : ;;
       4) rm -f "$tries_file" "$red_file" 2>/dev/null; state_write done; exit 0 ;;

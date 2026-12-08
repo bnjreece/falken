@@ -287,8 +287,7 @@ case "$ev" in
     trap 'rm -f "$bmark" 2>/dev/null; tool_clear' EXIT
 
     # Consult the installed policy helper before opening any repo manifest.
-    cwd=$(printf '%s' "$payload" | /usr/bin/python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("cwd",""))' 2>/dev/null)
-    root=$(/usr/bin/python3 -I "$bindir/../scripts/falken_repo.py" "$cwd" 2>/dev/null)
+    root=$(printf '%s' "$payload" | /usr/bin/python3 -I "$bindir/../scripts/falken_repo.py" --stop-root 2>/dev/null)
     case $? in
       0) : ;;
       4) rm -f "$cf" "$rmark" 2>/dev/null; echo done > "$f"; exit 0 ;;

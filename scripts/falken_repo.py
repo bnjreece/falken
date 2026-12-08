@@ -114,13 +114,17 @@ if __name__ == "__main__":
         if sys.argv[1] == "--hook-path" and len(sys.argv) == 2:
             print(host_path())
             sys.exit(0)
-        repo = gated_repo(sys.argv[1])
+        if sys.argv[1:] != ["--stop-root"]:
+            sys.exit(3)
+        payload = json.load(sys.stdin)
+        if not isinstance(payload, dict):
+            sys.exit(3)
+        repo = gated_repo(payload.get("cwd"))
     except (OSError, ValueError, TypeError, RuntimeError):
         sys.exit(3)
     if repo:
-        # Shell command substitution strips trailing newlines. Decline names it
-        # cannot represent, rather than passing a different root to the verifier.
-        if "\n" not in str(repo[0]):
-            print(repo[0])
-            sys.exit(0)
+        # A directory separator keeps trailing newlines in the name intact when
+        # the shell captures stdout. The verifier accepts this equivalent path.
+        print(str(repo[0]) + "/")
+        sys.exit(0)
     sys.exit(4)

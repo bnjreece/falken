@@ -89,6 +89,22 @@ exec "$@"
         self.assertFalse((self.repo / "linted").exists())
         self.assertFalse((self.home / "op-runs").exists())
 
+    def test_stop_uses_the_exact_checkout_name_including_trailing_newline(self):
+        sibling = self.repo.with_name(self.repo.name + "\n")
+        (sibling / ".git").mkdir(parents=True)
+        (sibling / "package.json").write_bytes((self.repo / "package.json").read_bytes())
+        for provider in ("claude", "codex"):
+            with self.subTest(provider=provider):
+                for approved in (self.repo, sibling):
+                    self.policy.write_text(json.dumps({str(approved): {"verify": True}}))
+                    for event in ("UserPromptSubmit", "Stop"):
+                        result = self.run_tool(provider + "-state-hook", cwd=sibling,
+                                               payload={"cwd": str(sibling), "hook_event_name": event})
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertFalse((self.repo / "ran").exists())
+                    self.assertEqual((sibling / "ran").exists(), approved == sibling)
+                (sibling / "ran").unlink()
+
     def test_verify_and_file_lint_strip_credentials_and_raw_output(self):
         self.allow(verify=True)
         result = self.verify()
