@@ -675,9 +675,11 @@ if os.environ.get('VERIFY_LOCK'):
     with open(os.environ['VERIFY_LOCK'], 'a') as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            print('lock was free')
+            state = 'free'
         except BlockingIOError:
-            print('lock was held')
+            state = 'held'
+        with open(os.environ['VERIFY_LOCK'] + '.observed', 'w') as record:
+            record.write(state)
 if os.environ.get('VERIFY_ABORT'):
     stamp = os.environ.get('VERIFY_ABORT_AT') or datetime.datetime.now(
         datetime.timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
@@ -685,7 +687,8 @@ if os.environ.get('VERIFY_ABORT'):
         log.write(json.dumps({'type': 'abort', 'timestamp': stamp, 'data': {'reason': 'user_initiated'}}) + '\n')
 if os.environ.get('VERIFY_SHOW_BOARD'):
     with open(os.environ['VERIFY_SHOW_BOARD']) as board:
-        print('board during verify: ' + board.read().strip())
+        with open(os.environ['VERIFY_SHOW_BOARD'] + '.observed', 'w') as record:
+            record.write(board.read().strip())
 if os.environ.get('VERIFY_LINGER'):
     import subprocess
     child = subprocess.Popen(['sleep', '30'], stdout=sys.stdout, stderr=sys.stdout)
@@ -718,12 +721,18 @@ class GateTests(CopilotCase):
         self.bin.mkdir()
         for name in ('copilot-state-hook', 'tmux-state-sync'):
             shutil.copy2(ROOT / 'bin' / name, self.bin / name)
+        scripts = self.home / 'scripts'
+        scripts.mkdir()
+        shutil.copy2(ROOT / 'scripts/falken_repo.py', scripts)
         verify = self.bin / 'falken-verify'
         verify.write_text(FAKE_VERIFY)
         verify.chmod(0o755)
         self.repo = self.home / 'repo'
         (self.repo / '.git').mkdir(parents=True)
         (self.repo / 'package.json').write_text('{"falken": {"tier": "prototype"}}')
+        self.policy = self.home / '.falken/trusted-repos.json'
+        self.policy.parent.mkdir(exist_ok=True)
+        self.policy.write_text(json.dumps({str(self.repo.resolve()): {"verify": True}}))
         self.cwd = self.repo / 'src'          # a session started below the repo root
         self.cwd.mkdir()
         self.verify_calls = self.home / 'verify-calls'
@@ -780,29 +789,35 @@ class GateTests(CopilotCase):
         self.assertEqual(self.gate_stop(rc=1), ('done', None, ''))
         (self.repo / 'package.json').write_text('not json')
         self.gate_prompt()
-        self.assertEqual(self.gate_stop(rc=1), ('done', None, ''))
+        self.assertEqual(self.gate_stop(rc=1), ('needs', None, ''))
+        self.assertEqual(self.verify_runs(), [])
+
+    def test_repository_alone_cannot_enable_the_gate(self):
+        self.policy.unlink()
+        self.gate_prompt()
+        self.assertEqual(self.gate_stop(), ('done', None, ''))
         self.assertEqual(self.verify_runs(), [])
 
     def test_the_opt_in_is_read_at_the_git_root(self):
         (self.cwd / 'package.json').write_text('{"name": "a-workspace-package"}')
         self.gate_prompt()
         self.gate_stop(rc=0)
-        self.assertEqual(self.verify_runs(), [[str(self.repo)]])
+        self.assertEqual(self.verify_runs(), [[str(self.repo.resolve())]])
 
     def test_green_is_done_and_verify_gets_the_repo_root(self):
         self.gate_prompt()
         self.assertEqual(self.gate_stop(rc=0), ('done', None, ''))
-        self.assertEqual(self.verify_runs(), [[str(self.repo)]])
+        self.assertEqual(self.verify_runs(), [[str(self.repo.resolve())]])
         self.assertEqual(self.facts().get('tries', 0), 0)
         self.assertNotIn('verifying', self.facts())
 
-    def test_red_blocks_the_stop_with_the_output_and_a_nonce(self):
+    def test_red_blocks_the_stop_with_a_fixed_message_and_nonce(self):
         self.gate_prompt()
         board, block, err = self.gate_stop(rc=1)
         self.assertEqual((board, err), ('working', ''))
         self.assertEqual(set(block), {'decision', 'reason'})
         self.assertEqual(block['decision'], 'block')
-        self.assertTrue(block['reason'].startswith('lint failed: bin/example: syntax error\n\n'))
+        self.assertNotIn('syntax error', block['reason'])
         self.assertNotIn('\x1b', block['reason'])
         self.assertIn('verify RED (attempt 1/3)', block['reason'])
         self.assertEqual(self.facts()['pending'], [self.nonce(block)])
@@ -874,7 +889,7 @@ class GateTests(CopilotCase):
             self.gate_prompt()
             board, block, err = self.gate_stop(rc=rc, out='op: not signed in\n')
             self.assertEqual((board, block), ('needs', None), rc)
-            self.assertIn('op: not signed in', err)
+            self.assertNotIn('op: not signed in', err)
             self.assertIn('verify could not run honestly', err)
         (self.bin / 'falken-verify').chmod(0o644)
         self.gate_prompt()
@@ -888,18 +903,13 @@ class GateTests(CopilotCase):
         self.assertEqual((board, block), ('needs', None))
         self.assertIn('could not start', err)
 
-    def test_undecodable_output_still_blocks(self):
-        self.gate_prompt()
-        board, block, _ = self.gate_stop(rc=1, out='bad byte: \udcff\n')
-        self.assertEqual(board, 'working')
-        self.assertIn('bad byte: �', block['reason'])
-
-    def test_only_the_tail_of_long_output_is_sent(self):
-        for size in (10_000, 200_000):                 # under and over what the hook reads
+    def test_repo_output_is_never_in_the_block(self):
+        for out in ('bad byte: \udcff\n', 'x' * 200_000 + 'END', '\x1b[31msecret'):
             self.gate_prompt()
-            _, block, _ = self.gate_stop(rc=1, out='x' * size + 'END\n')
-            head = block['reason'].split('\n\n--- falken gate')[0]
-            self.assertEqual((len(head), head[-3:]), (4096, 'END'))
+            board, block, err = self.gate_stop(rc=1, out=out)
+            self.assertEqual((board, err), ('working', ''))
+            self.assertTrue(block['reason'].startswith('--- falken gate ['))
+            self.assertLess(len(block['reason']), 200)
 
     def test_a_new_conversation_does_not_inherit_a_red_tree(self):
         self.gate_prompt()
@@ -937,25 +947,7 @@ class GateTests(CopilotCase):
         (self.repo / 'package.json').unlink()
         os.mkfifo(self.repo / 'package.json')          # a read would wait for a writer forever
         self.gate_prompt()
-        self.assertEqual(self.gate_stop(rc=1), ('done', None, ''))
-
-    def test_output_that_cannot_be_read_back_surfaces_needs(self):
-        site = self.home / 'site'
-        site.mkdir()
-        (site / 'sitecustomize.py').write_text(
-            "import tempfile\n"
-            "_make = tempfile.TemporaryFile\n"
-            "class Unreadable:\n"
-            "    def __init__(self): self.file = _make()\n"
-            "    def fileno(self): return self.file.fileno()\n"
-            "    def seek(self, *args): raise OSError('seek failed')\n"
-            "    def __enter__(self): return self\n"
-            "    def __exit__(self, *args): self.file.close()\n"
-            "tempfile.TemporaryFile = lambda *args, **kwargs: Unreadable()\n")
-        self.gate_prompt()
-        board, block, stderr = self.gate_stop(rc=1, PYTHONPATH=str(site))
-        self.assertEqual((board, block), ('needs', None))
-        self.assertIn('output could not be read', stderr)
+        self.assertEqual(self.gate_stop(rc=1), ('needs', None, ''))
 
     def test_an_opt_out_after_an_undecided_verify_ends_done(self):
         self.gate_prompt()
@@ -1000,12 +992,6 @@ class GateTests(CopilotCase):
             board, block, _ = self.gate_stop(rc=rc, COPILOT_HOME='.copilot')
             self.assertEqual((board, block), (want, None), rc)
 
-    def test_hyperlinks_and_control_bytes_are_stripped_from_the_reason(self):
-        self.gate_prompt()
-        out = '\x1b]8;;file:///x/bin/a.js\x1b\\bin/a.js\x1b]8;;\x1b\\: \x1b[38:2::255:0:0merror\x1b[0m\r\n\x07\tdone\n'
-        _, block, _ = self.gate_stop(rc=1, out=out)
-        self.assertTrue(block['reason'].startswith('bin/a.js: error\n\tdone\n\n--- falken gate ['))
-
     def test_a_log_whose_tail_window_holds_no_turn_record_never_lets_red_block(self):
         window = 256 * 1024
         line = json.dumps({'type': 'hook.start', 'data': {'pad': 'x' * 200}}) + '\n'
@@ -1040,15 +1026,6 @@ class GateTests(CopilotCase):
         self.assertIn('did not finish within 1 s', stderr)
         self.assertNotIn('verifying', self.facts())
 
-    def test_output_that_cannot_be_captured_surfaces_needs(self):
-        site = self.home / 'site'
-        site.mkdir()
-        (site / 'sitecustomize.py').write_text("import tempfile\ntempfile.tempdir = '/nonexistent-falken'\n")
-        self.gate_prompt()
-        board, block, stderr = self.gate_stop(rc=0, PYTHONPATH=str(site))
-        self.assertEqual((board, block), ('needs', None))
-        self.assertIn('could not capture output', stderr)
-
     def test_a_nonce_from_another_conversation_is_a_human_prompt(self):
         self.gate_prompt()
         _, block, _ = self.gate_stop(rc=1)
@@ -1077,13 +1054,13 @@ class GateTests(CopilotCase):
         board = self.home / '.claude/agent-state' / SESSION
         self.gate_prompt()
         _, block, _ = self.gate_stop(rc=1, out='', VERIFY_SHOW_BOARD=str(board))
-        self.assertTrue(block['reason'].startswith('board during verify: working'))
+        self.assertEqual(Path(str(board) + '.observed').read_text(), 'working')
 
     def test_verify_runs_outside_the_board_lock(self):
         lock = self.home / '.falken/codex/state-locks' / hashlib.sha256(SESSION.encode()).hexdigest()
         self.gate_prompt()
         _, block, _ = self.gate_stop(rc=1, out='', VERIFY_LOCK=str(lock))
-        self.assertTrue(block['reason'].startswith('lock was free'))
+        self.assertEqual(Path(str(lock) + '.observed').read_text(), 'free')
 
     def test_a_ctrl_c_during_verify_is_decided_by_the_gate(self):
         self.gate_prompt()
@@ -1275,11 +1252,15 @@ class PluginTests(CopilotCase):
         copy.mkdir()
         for name in ('copilot-state-hook', 'tmux-state-sync'):
             shutil.copy2(ROOT / 'bin' / name, copy / name)
+        scripts = self.home / 'scripts'
+        scripts.mkdir()
+        shutil.copy2(ROOT / 'scripts/falken_repo.py', scripts)
         result = subprocess.run([sys.executable, str(copy / 'copilot-state-hook'), 'UserPromptSubmit'],
                                 input=json.dumps(self.pascal('UserPromptSubmit', prompt='go')), text=True,
                                 capture_output=True, env=self.env, timeout=60)
         self.assertEqual((result.returncode, self.board()), (0, 'working'), result.stderr)
         self.assertEqual(sorted(p.name for p in copy.iterdir()), ['copilot-state-hook', 'tmux-state-sync'])
+        self.assertEqual(sorted(p.name for p in scripts.iterdir()), ['falken_repo.py'])
 
     def test_launcher_scopes_the_plugin_to_one_process(self):
         (self.fakebin / 'copilot').write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$HOME/copilot-args"\n')
@@ -1297,6 +1278,25 @@ class PluginTests(CopilotCase):
             (self.fakebin / name).chmod(0o755)
         return subprocess.run([str(GHSD), *args, str(self.cwd)], env=dict(self.env, **env),
                               capture_output=True, text=True, timeout=20)
+
+    def test_xsd_uses_only_an_exact_match_or_the_new_session_id(self):
+        launcher = self.fakebin / 'codex-falken'
+        launcher.write_text('#!/bin/sh\nexit 0\n')
+        launcher.chmod(0o755)
+        for flags, expected_code, expected_calls in [
+                ({'HAS_SESSION': '1'}, 0, ['has-session -t =my-agent', 'attach -t =my-agent']),
+                ({'NEW_SESSION_FAIL': '1'}, 1, ['has-session -t =my-agent',
+                    f'new-session -d -P -F #{{session_id}} -s my-agent -n codex-danger -c {self.cwd}']),
+                ({}, 0, ['has-session -t =my-agent',
+                    f'new-session -d -P -F #{{session_id}} -s my-agent -n codex-danger -c {self.cwd}',
+                    'send-keys -t $7 codex-falken --dangerously-bypass-approvals-and-sandbox Enter',
+                    'attach -t $7'])]:
+            with self.subTest(flags=flags):
+                self.calls.write_text('')
+                result = subprocess.run([ROOT / 'bin/xsd', 'my-agent', str(self.cwd)],
+                                        env=dict(self.env, **flags), capture_output=True, timeout=20)
+                self.assertEqual(result.returncode, expected_code)
+                self.assertEqual(self.calls.read_text().splitlines(), expected_calls)
 
     def test_ghsd_types_only_into_the_session_it_created(self):
         self.assertEqual(self.ghsd('my-agent').returncode, 0)

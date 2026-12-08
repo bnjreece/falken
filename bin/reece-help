@@ -13,10 +13,8 @@ ${L3}   ▀    ▀  ▀ ▀▀▀▀ ▀  ▀ ▀▀▀▀ ▀  ▀${x}
   ${d}Falken · the falcon over your fleet${x}   ${b}·${x}   ${y}${b}esc or q to close${x}
 
   ${b}SESSIONS${x}
-    ${g}cs${x} [name]        start/attach a Claude session (plays the reece splash on create)
-    ${g}csd${x} [name]       same, but --dangerously-skip-permissions
-    ${g}xsd${x} [name] [dir] Codex session, approvals and sandbox bypassed
-    ${g}ghsd${x} [name] [dir] GitHub Copilot CLI session, --yolo
+    ${g}claude${x} · ${g}codex-falken${x} · ${g}copilot-falken${x}   start in a tmux pane
+    Optional bypass launchers: ${g}xsd${x} (Codex) and ${g}ghsd${x} (Copilot)
     ${g}ta${x} <name> attach   ${g}tl${x} list   ${g}tk${x} <name> kill
 
   ${b}STATUS BAR${x} ${d}(bottom of every session)${x}

@@ -323,10 +323,10 @@ class FvCase(unittest.TestCase):
 
 
 class StatusReadTests(FvCase):
-    def test_status_orders_by_urgency_and_reads_the_transcript(self):
+    def test_detailed_status_orders_by_urgency_and_reads_the_transcript(self):
         self.set_state('gamma', 'needs', age=300)
         self.set_state('beta', 'working')
-        rc, out = self.fv('status')
+        rc, out = self.fv('status', '--details')
         self.assertEqual(rc, 0)
         lines = out.splitlines()
         self.assertIn('3 sessions.', lines[0])
@@ -341,6 +341,28 @@ class StatusReadTests(FvCase):
         self.assertIn('last reply: Fixed the login bug.', alpha)
         self.assertNotIn('codeword', out)
         self.assertIn('[blocked word]', alpha)
+
+    def test_default_status_lists_recorded_state_without_reading_turns_or_panes(self):
+        self.set_state('gamma', 'needs', age=300)
+        (self.board / 'alpha').unlink()
+        fv = self.in_process()
+        with mock.patch.object(fv, 'viewport', side_effect=AssertionError('implicit viewport')), \
+                mock.patch.object(fv, 'screen', side_effect=AssertionError('implicit screen')), \
+                mock.patch.object(fv, 'last_turn', side_effect=AssertionError('read Claude conversation')):
+            out = fv.cmd_status([])
+        self.assertIn('Recorded states.', out)
+        self.assertIn('Needs you: gamma.', out)
+        self.assertIn('alpha - in an unknown state', out)
+        self.assertNotIn('login bug', out)
+        self.assertNotIn('topic:', out)
+        self.assertNotIn('last reply:', out)
+
+    def test_unknown_status_arguments_do_not_expose_session_details(self):
+        for args in [('--detail',), ('--details', 'extra'), ('alpha',)]:
+            rc, out = self.fv('status', *args)
+            self.assertNotEqual(rc, 0)
+            self.assertIn('Usage: fv status [--details]', out)
+            self.assertNotIn('login bug', out)
 
     def test_a_name_that_looks_like_a_path_reads_no_file(self):
         secret = self.home / 'secret.txt'
@@ -421,7 +443,8 @@ class StatusReadTests(FvCase):
             {'type': 'user', 'timestamp': datetime.fromtimestamp(time.time() - 30, timezone.utc).isoformat(),
              'message': {'role': 'user', 'content': '[Request interrupted by user]'}}) + '\n')
         self.new('delta', 'busy', 'claude', claude='sid-delta', state='working')
-        self.assertIn('delta - working', self.fv('status')[1])
+        self.assertIn('delta - stopped (interrupted)', self.fv('status')[1])
+        self.assertIn('delta - working', self.fv('status', '--details')[1])
         rc, out = self.fv('send', 'delta', 'more')
         self.assertIn('delta is busy', out)
         self.assertEqual(self.typed('delta', wait=0.3), '')
@@ -443,7 +466,7 @@ class StatusReadTests(FvCase):
             self.assertEqual(self.typed(name), 'more\n', state)
             # The busy footer guards sends even while the switcher and FV keep a parked session wrapped.
             display = 'wrapped' if state == 'wrapped' else 'working'
-            self.assertIn(f'{name} - {display}', self.fv('status')[1])
+            self.assertIn(f'{name} - {display}', self.fv('status', '--details')[1])
             rc, out = self.fv('wait', name, '0')
             self.assertTrue(out.startswith('RUNNING:'), (state, out))
             rc, out = self.fv('stop', name)
@@ -1342,7 +1365,11 @@ class UnitTests(unittest.TestCase):
                 with self.subTest(status=status, queued=queued):
                     history.return_value = ('turn', status, 'prompt about tests', reply)
                     pending.return_value = queued
-                    self.assertIn('dev - ' + state, fv.cmd_status([]))
+                    summary = fv.cmd_status([])
+                    self.assertIn('dev - ' + state, summary)
+                    self.assertNotIn('prompt about tests', summary)
+                    self.assertNotIn('long reply', summary)
+                    history.assert_called_with('rollout-example.jsonl', include_text=False)
                     short = fv.cmd_read(['dev'])
                     self.assertIn('prompt about tests', short)
                     self.assertIn('fv read dev --full', short)
@@ -1354,10 +1381,36 @@ class UnitTests(unittest.TestCase):
                     agent.return_value = ('codex', path, 10)
                     history.return_value = None
                     pending.return_value = False
-                    for out in [fv.cmd_read(['dev']), fv.cmd_read(['dev', '--full']), fv.cmd_status([])]:
+                    summary = fv.cmd_status([])
+                    self.assertIn('dev - in an unknown state', summary)
+                    self.assertIn('Use fv read NAME to check a session with an unknown state.', summary)
+                    self.assertNotIn('Codex history is unavailable', summary)
+                    for out in [fv.cmd_read(['dev']), fv.cmd_read(['dev', '--full']), fv.cmd_status(['--details'])]:
                         self.assertIn('history', out)
                         self.assertIn('fv read dev', out)
                         self.assertNotIn('dev is done', out)
+
+    def test_codex_default_status_requires_only_turn_metadata(self):
+        fv = self.fv
+        thread = str(fv.uuid.UUID(int=1))
+        path = 'rollout-' + thread + '.jsonl'
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, CODEX_HOME=home), \
+                mock.patch.object(fv, 'panes', return_value={'dev': {'pane': '%1'}}), \
+                mock.patch.object(fv, 'ps_table', return_value={}), \
+                mock.patch.object(fv, 'agent_pid', return_value=('codex', path, 10)), \
+                mock.patch.object(fv, 'phone_client', return_value=(None, None)), \
+                mock.patch.object(fv, 'orchestrator_name', return_value=None), \
+                mock.patch.object(fv, 'board_raw', return_value=('idle', 0)), \
+                mock.patch.object(fv, 'codex_pending', return_value=False):
+            # There is no thread_items table. Fetching the prompt or reply would fail.
+            db = fv.sqlite3.connect(str(Path(home) / 'thread_history_1.sqlite'))
+            with db:
+                db.execute('CREATE TABLE thread_turns(thread_id,turn_id,status,rollout_ordinal)')
+                db.execute('INSERT INTO thread_turns VALUES(?, ?, ?, ?)', (thread, 't1', 'inProgress', 2))
+                db.execute('INSERT INTO thread_turns VALUES(?, ?, ?, ?)', (thread, 't0', 'completed', 1))
+            db.close()
+            self.assertIn('dev - working', fv.cmd_status([]))
+            self.assertIn('history is unavailable', fv.cmd_status(['--details']))
 
     def test_codex_needs_user_input_without_screen_capture(self):
         fv = self.fv
@@ -1399,7 +1452,7 @@ class UnitTests(unittest.TestCase):
             if pane['pid'] == 30:
                 return 'claude', 'doc-history', 30
             return 'codex', 'thread-' + str(pane['pid']), pane['pid']
-        def history(path):
+        def history(path, *, include_text):
             return ('turn', 'completed', 'question', 'answer for ' + path)
 
         with mock.patch.object(fv, 'panes', return_value=panes), \
@@ -1411,7 +1464,11 @@ class UnitTests(unittest.TestCase):
                 mock.patch.object(fv, 'board_state', return_value=('done', 0)), \
                 mock.patch.object(fv, 'viewport', return_value=[]) as viewport, \
                 mock.patch.object(fv, 'last_turn', return_value=('docs', 'q', 'docs reply', True, 'docs reply', '', False)):
-            rows = fv.cmd_status([]).splitlines()
+            basic = fv.cmd_status([])
+            self.assertNotIn('answer for', basic)
+            self.assertNotIn('docs reply', basic)
+            viewport.assert_not_called()
+            rows = fv.cmd_status(['--details']).splitlines()
             for name, number in [('frontend', '10'), ('backend', '20')]:
                 row = next(r for r in rows if r.startswith(name + ' -'))
                 self.assertIn('answer for thread-' + number, row)
@@ -1496,7 +1553,8 @@ while not (root / 'release').exists():
                         with self.subTest(hint=hint, process_table_visible=bool(visible_table)):
                             pane['command'] = hint
                             self.assertIn('Check the session', fv.cmd_read(['dev']))
-                            self.assertIn('Check the session', fv.cmd_status([]))
+                            self.assertIn('dev - in an unknown state', fv.cmd_status([]))
+                            self.assertIn('Check the session', fv.cmd_status(['--details']))
 
     def test_codex_queue_requires_one_writer_in_the_selected_home(self):
         root = '/tmp/codex-home'
@@ -1601,7 +1659,8 @@ while not (root / 'release').exists():
                     mock.patch.object(fv, 'agent_pid', return_value=('codex', path, 10)):
                 with mock.patch.object(fv, 'phone_client', return_value=(None, None)):
                     self.assert_latest_read('use the new file', keyboard_reply, 'phone reply')
-                    self.assertIn('last prompt: use the new file', fv.cmd_status([]))
+                    self.assertNotIn('use the new file', fv.cmd_status([]))
+                    self.assertIn('last prompt: use the new file', fv.cmd_status(['--details']))
                     board.return_value = ('wrapped', 0)
                     self.assert_wrapped_read_and_status()
                     board.return_value = ('done', 0)

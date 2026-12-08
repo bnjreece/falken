@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/bin/bash -p
 # claude-state-hook — records the current tmux session's Claude agent state for the
 # tmux status bar, AND (BUILD 1) is the single writer that runs the verify gate on Stop.
 # Wired as a Claude Code hook (see ~/.claude/settings.json). Reads the hook JSON payload
@@ -12,7 +12,11 @@
 # writes state AND sets the block/allow exit atomically -> this Stop branch, which calls the
 # `falken-verify` helper synchronously and then writes state + exits 2-or-0 itself.
 [ -n "$TMUX_PANE" ] || exit 0                                   # only meaningful inside tmux
-payload=$(cat)
+payload=$(/bin/cat)
+script=$(/usr/bin/python3 -I -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$0") || exit 0
+bindir=${script%/*}
+PATH=$(printf '%s' "$payload" | /usr/bin/python3 -I "$bindir/../scripts/falken_repo.py" --hook-path) || PATH=/usr/bin:/bin
+export PATH
 ev=$(printf '%s' "$payload" | grep -o '"hook_event_name":"[^"]*"' | head -1 | cut -d'"' -f4)
 sess=$(tmux display -pt "$TMUX_PANE" '#{session_name}' 2>/dev/null) || exit 0
 [ -n "$sess" ] || exit 0
@@ -105,8 +109,7 @@ tool_depth() {
 # description, and if Claude Code rewords the watch so the prefix stops matching, the old
 # over-report returns rather than a false `done`.
 bg_task_count() {
-  command -v python3 >/dev/null 2>&1 || return 0
-  printf '%s' "$payload" | python3 -c 'import json,sys
+  printf '%s' "$payload" | /usr/bin/python3 -I -c 'import json,sys
 try:
     d=json.load(sys.stdin)
 except Exception:
@@ -283,40 +286,18 @@ case "$ev" in
     # clears by process exit, and UserPromptSubmit/SessionEnd clear it independently.
     trap 'rm -f "$bmark" 2>/dev/null; tool_clear' EXIT
 
-    # ---- STEP 2: OPT-IN (repo-root walk + falken key presence) ----
-    # Walk UP from the payload cwd to the first dir containing .git (the repo boundary). The walk
-    # itself needs NO python3 (pure filesystem), so a missing interpreter cannot silently un-gate.
-    cwd=$(printf '%s' "$payload" | grep -o '"cwd":"[^"]*"' | head -1 | cut -d'"' -f4)
-    root=""
-    wd="$cwd"
-    while [ -n "$wd" ] && [ "$wd" != "/" ]; do
-      if [ -e "$wd/.git" ]; then root="$wd"; break; fi
-      wd=$(dirname "$wd")
-    done
-    gated=0
-    if [ -n "$root" ] && [ -f "$root/package.json" ]; then
-      if command -v python3 >/dev/null 2>&1; then
-        hasf=$(python3 -c 'import json,sys
-try:
-    d=json.load(open(sys.argv[1]))
-except Exception:
-    print("0"); sys.exit(0)
-print("1" if isinstance(d,dict) and "falken" in d else "0")' "$root/package.json" 2>/dev/null)
-        [ "$hasf" = "1" ] && gated=1
-      else
-        # python3 unavailable: grep fallback so "can't tell" does not resolve to a false done.
-        # Matches a real key ("falken":) but not a dependency name like "falken-utils".
-        if grep -q '"falken"[[:space:]]*:' "$root/package.json" 2>/dev/null; then gated=1; fi
-      fi
-    fi
-    if [ "$gated" != "1" ]; then
-      echo done > "$f"                                          # un-gated repo / cockpit -> finished
-      exit 0
-    fi
+    # Consult the installed policy helper before opening any repo manifest.
+    cwd=$(printf '%s' "$payload" | /usr/bin/python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("cwd",""))' 2>/dev/null)
+    root=$(/usr/bin/python3 -I "$bindir/../scripts/falken_repo.py" "$cwd" 2>/dev/null)
+    case $? in
+      0) : ;;
+      4) rm -f "$cf" "$rmark" 2>/dev/null; echo done > "$f"; exit 0 ;;
+      *) echo needs > "$f"; exit 0 ;;
+    esac
 
     # stop_hook_active: parsed via python3 (never grep an unquoted bool). BACKSTOP allow-signal
     # only — it is NEVER used to authorize a block. Empty if python3 absent (backstop just no-ops).
-    sha=$(printf '%s' "$payload" | python3 -c 'import json,sys
+    sha=$(printf '%s' "$payload" | /usr/bin/python3 -I -c 'import json,sys
 try:
     d=json.load(sys.stdin)
 except Exception:
@@ -353,12 +334,10 @@ print("1" if d.get("stop_hook_active") is True else "0")' 2>/dev/null)
     fi
 
     # ---- STEP 4: VERIFY (runs on EVERY attempt, including the cap attempt) ----
-    # Resolve falken-verify by ABSOLUTE path — hooks can run with a PATH that excludes ~/bin, and a
+    # Use the verifier shipped beside this hook. A
     # bare "command not found" (rc 127) would be misread as RED and block spuriously. If the helper
     # is genuinely missing, fail SAFE: surface as needs (never a false green, never a forced loop).
-    FV=$(command -v falken-verify 2>/dev/null)
-    [ -x "$FV" ] || FV="$HOME/bin/falken-verify"
-    [ -x "$FV" ] || FV="$HOME/bnjmn/falken/bin/falken-verify"
+    FV="$bindir/falken-verify"
     if [ ! -x "$FV" ]; then
       rm -f "$cf" 2>/dev/null; echo needs > "$f"
       printf 'falken gate: falken-verify helper not found; surfacing as needs (cannot verify).\n' >&2
@@ -369,7 +348,7 @@ print("1" if d.get("stop_hook_active") is True else "0")' 2>/dev/null)
                                                                   # live until THIS process exits (after the
                                                                   # state write below), sealing the
                                                                   # false-green window end to end.
-    out=$("$FV" "$root" 2>&1); rc=$?
+    "$FV" "$root" >/dev/null 2>&1; rc=$?
 
     # Respect an explicit HUMAN signal set DURING the ~100s verify window: if the user parked the
     # session (wrapped) or a permission gate landed (needs) while verify ran, do NOT clobber it and
@@ -394,7 +373,6 @@ print("1" if d.get("stop_hook_active") is True else "0")' 2>/dev/null)
                                                                 # unresolved env, no lb test surface)
         printf 'verify could not run (infra/env)\n' > "$rmark"
         rm -f "$cf" 2>/dev/null; echo needs > "$f"
-        printf '%s\n' "$out" | tail -c 2048 >&2
         printf '\n--- falken gate: verify could not run (infra/env, not a code failure); surfacing as needs. ---\n' >&2
         exit 0 ;;
       *)                                                        # RED (genuine code failure)
@@ -406,13 +384,11 @@ print("1" if d.get("stop_hook_active") is True else "0")' 2>/dev/null)
           rm -f "$cf" 2>/dev/null
           echo needs > "$f"                                     # longest-waiting ✋, no more forced loops
           tmux display-message "falken: $sess verify red after $n tries" 2>/dev/null
-          printf '%s\n' "$out" | tail -c 2048 >&2
           printf '\n--- falken gate: verify still RED after %s attempts; surfacing as needs, no longer blocking. ---\n' "$n" >&2
           exit 0
         fi
         echo working > "$f"                                     # LED lit, NOT done; agent keeps fixing
-        printf '%s\n' "$out" | tail -c 4096 >&2
-        printf '\n--- falken gate: verify RED (attempt %s/%s). Fix the above, then finish; the gate re-checks on stop. ---\n' "$n" "$CAP" >&2
+        printf '\n--- falken gate: verify RED (attempt %s/%s). A project check failed; the gate re-checks on stop. ---\n' "$n" "$CAP" >&2
         exit 2 ;;
     esac
     ;;

@@ -1,13 +1,16 @@
-#!/bin/bash
+#!/bin/bash -p
 # codex-state-hook — Codex lifecycle adapter for the Falken tmux board.
 # Claude keeps its existing adapter untouched. Both publish the same state words.
 
 [ -n "$TMUX_PANE" ] || exit 0
-payload=$(cat)
-command -v python3 >/dev/null 2>&1 || exit 0
+payload=$(/bin/cat)
+script=$(/usr/bin/python3 -I -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$0") || exit 0
+bindir=${script%/*}
+PATH=$(printf '%s' "$payload" | /usr/bin/python3 -I "$bindir/../scripts/falken_repo.py" --hook-path) || PATH=/usr/bin:/bin
+export PATH
 
 field() {
-  printf '%s' "$payload" | python3 -c 'import json,sys
+  printf '%s' "$payload" | /usr/bin/python3 -I -c 'import json,sys
 try: d=json.load(sys.stdin)
 except Exception: print(""); sys.exit(0)
 v=d.get(sys.argv[1], "")
@@ -93,20 +96,12 @@ case "$ev" in
   Stop)
     tool_clear
     cwd=$(field cwd)
-    root=""; walk="$cwd"
-    while [ -n "$walk" ] && [ "$walk" != / ]; do
-      if [ -e "$walk/.git" ]; then root="$walk"; break; fi
-      walk=$(dirname "$walk")
-    done
-
-    gated=0
-    if [ -n "$root" ] && [ -f "$root/package.json" ]; then
-      gated=$(python3 -c 'import json,sys
-try: d=json.load(open(sys.argv[1]))
-except Exception: print("0"); sys.exit(0)
-print("1" if isinstance(d,dict) and "falken" in d else "0")' "$root/package.json" 2>/dev/null)
-    fi
-    if [ "$gated" != 1 ]; then state_write done; exit 0; fi
+    root=$(/usr/bin/python3 -I "$bindir/../scripts/falken_repo.py" "$cwd" 2>/dev/null)
+    case $? in
+      0) : ;;
+      4) rm -f "$tries_file" "$red_file" 2>/dev/null; state_write done; exit 0 ;;
+      *) state_write needs; exit 0 ;;
+    esac
 
     stop_active=$(field stop_hook_active)
     n=$(cat "$tries_file" 2>/dev/null)
@@ -124,9 +119,7 @@ print("1" if isinstance(d,dict) and "falken" in d else "0")' "$root/package.json
       exit 0
     fi
 
-    verifier=$(command -v falken-verify 2>/dev/null)
-    [ -x "$verifier" ] || verifier="$HOME/bin/falken-verify"
-    [ -x "$verifier" ] || verifier="$HOME/bnjmn/falken/bin/falken-verify"
+    verifier="$bindir/falken-verify"
     if [ ! -x "$verifier" ]; then
       rm -f "$tries_file" 2>/dev/null; state_write needs
       printf 'falken gate: falken-verify is missing; surfacing as needs.\n' >&2
@@ -135,7 +128,7 @@ print("1" if isinstance(d,dict) and "falken" in d else "0")' "$root/package.json
 
     : > "$verifying_file" 2>/dev/null
     trap 'rm -f "$verifying_file" 2>/dev/null' EXIT
-    output=$("$verifier" "$root" 2>&1); rc=$?
+    "$verifier" "$root" >/dev/null 2>&1; rc=$?
     current=$(cat "$state_file" 2>/dev/null)
     if [ "$current" = wrapped ] || [ "$current" = needs ]; then exit 0; fi
 
@@ -145,19 +138,16 @@ print("1" if isinstance(d,dict) and "falken" in d else "0")' "$root/package.json
         state_write done; exit 0 ;;
       2|3)
         rm -f "$tries_file" 2>/dev/null; state_write needs
-        printf '%s\n' "$output" | tail -c 2048 >&2
         printf '\n--- falken gate: verification could not run honestly; surfacing as needs. ---\n' >&2
         exit 0 ;;
       *)
         printf 'verify red (attempt %s/%s)\n' "$n" "$cap" > "$red_file"
         if [ "$n" -ge "$cap" ]; then
           rm -f "$tries_file" 2>/dev/null; state_write needs
-          printf '%s\n' "$output" | tail -c 2048 >&2
           printf '\n--- falken gate: verify still RED after %s attempts; surfacing as needs. ---\n' "$n" >&2
           exit 0
         fi
         state_write working
-        printf '%s\n' "$output" | tail -c 4096 >&2
         printf '\n--- falken gate: verify RED (attempt %s/%s). Fix it, then finish; the gate re-checks on stop. ---\n' "$n" "$cap" >&2
         exit 2 ;;
     esac ;;

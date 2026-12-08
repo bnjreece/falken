@@ -1,0 +1,42 @@
+#!/usr/bin/env python3
+"""Link the standard Falken commands into ~/bin."""
+
+import argparse
+from pathlib import Path
+
+STANDARD = (
+    "claude-state-hook", "codex-falken", "codex-state-hook", "copilot-falken",
+    "copilot-state-hook", "falken", "falken-lint-file", "falken-reap",
+    "falken-verify", "fv", "reece", "reece-help", "reece-help-view",
+    "tmux-agent-state", "tmux-jump-done", "tmux-jump-filter", "tmux-jump-needs",
+    "tmux-reece-dot", "tmux-state-sync", "tmux-switch", "tmux-track-badge", "wrap",
+)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--with-bypass-launchers", action="store_true",
+                        help="also install xsd and ghsd, which disable provider safeguards")
+    args = parser.parse_args()
+    source = Path(__file__).resolve().parents[1] / "bin"
+    target = Path.home() / "bin"
+    commands = STANDARD + (("xsd", "ghsd") if args.with_bypass_launchers else ())
+    missing = []
+    for name in commands:
+        script = source / name
+        link = target / name
+        if not script.is_file():
+            parser.exit(1, f"Missing command in checkout: {script}\n")
+        if link.is_symlink() and link.resolve() == script:
+            continue
+        if link.exists() or link.is_symlink():
+            parser.exit(1, f"Existing command at {link}. Inspect it before installing.\n")
+        missing.append((link, script))
+    target.mkdir(parents=True, exist_ok=True)
+    for link, script in missing:
+        link.symlink_to(script)
+    print(f"Falken commands installed in {target}")
+
+
+if __name__ == "__main__":
+    main()

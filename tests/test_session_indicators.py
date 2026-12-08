@@ -151,7 +151,9 @@ class SessionIndicatorTests(unittest.TestCase):
         self.call(FV, 'orchestrator', 'set', 'planning')
         summary, row = self.call(FV, 'status').stdout.splitlines()
         self.assertIn('Needs you: planning.', summary)
-        self.assertRegex(row, r'^planning - needs you for [0-9]+s - codex - orchestrator - '
+        self.assertRegex(row, r'^planning - needs you for [0-9]+s - codex - orchestrator$')
+        detailed = self.call(FV, 'status', '--details').stdout.splitlines()[1]
+        self.assertRegex(detailed, r'^planning - needs you for [0-9]+s - codex - orchestrator - '
                               r'FV cannot verify the active conversation\. Check the session on the host\.$')
         self.assertRegex(self.rows(True)['planning'], r'^planning +needs +✋ *\d+s CX ORCH')
 

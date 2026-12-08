@@ -3,7 +3,16 @@
 # Keeping the hook layer on the command line avoids changing ordinary Codex sessions
 # and makes rollback as simple as launching `codex` directly or removing this wrapper.
 
-hook_command="$HOME/bin/codex-state-hook"
+# Each -c hook below is a session-flags hook. Codex collects hooks from
+# individual layers, so matching events in user, project and managed settings
+# retain their own handlers and trust. Leave permission settings to Codex.
+# Preserve existing native hook trust for simple absolute paths. For other homes
+# use a fixed shell command with double quotes escaped for the TOML string.
+# No external program or project-local Python module runs to build this setting.
+case "$HOME" in
+  *[!a-zA-Z0-9_./-]*) hook_command='\"$HOME/bin/codex-state-hook\"' ;;
+  *) hook_command="$HOME/bin/codex-state-hook" ;;
+esac
 
 exec codex \
   -c "hooks.SessionStart=[{hooks=[{type=\"command\",command=\"$hook_command\",timeout=5}]}]" \

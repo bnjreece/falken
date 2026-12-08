@@ -5,7 +5,8 @@ A phone voice agent (for example Rootshell's Voice Agent, which can run
 commands over SSH) uses fv to see and drive Falken sessions as clean text
 instead of reading the screen:
 
-  fv status               every session: state, how long, topic, last reply
+  fv status               names, recorded states, harnesses and session roles
+  fv status --details     adds topics, latest replies and live Claude state checks
   fv read NAME [--full]   the session's last prompt and the agent's reply
   fv read NAME --screen   the visible screen of the session instead
   fv send NAME TEXT...    type TEXT into the session's agent and press Enter
@@ -320,12 +321,12 @@ def interrupted_at(path, since):
     return None
 
 
-def live_state(name, path, pane=None, now=None):
+def live_state(name, path, pane=None, now=None, *, missing='idle'):
     """board_state(), except that a board still saying working after the turn was interrupted
     reads as stopped, aged from the interrupt, unless PANE's screen shows a turn running; and a
     board saying idle, done or wrapped reads as working while PANE's screen shows a turn running."""
     now = now if now is not None else time.time()
-    st, age = board_state(name, now)
+    st, age = board_state(name, now, missing=missing)
     if st == 'working' and age is not None:
         when = interrupted_at(path, now - age)
         if when is not None and not (pane and footer_running(viewport(pane))):
@@ -556,11 +557,15 @@ def codex_db(name):
     return sqlite3.connect((home / name).as_uri() + '?mode=ro', uri=True, timeout=.2)
 
 
-def codex_history(path, client_id=None):
+def codex_history(path, client_id=None, *, include_text=True):
     """Read the latest turn or the turn containing a particular user message."""
     try:
         db = codex_db('thread_history_1.sqlite')
         try:
+            if not include_text:
+                row = db.execute('SELECT turn_id,status FROM thread_turns WHERE thread_id=? '
+                                 'ORDER BY rollout_ordinal DESC LIMIT 1', (codex_id(path),)).fetchone()
+                return (*row, '', '') if row else None
             # A queued or mid-turn prompt may follow the turn's first user item.
             match = " AND json_extract(u.item_json, '$.clientId')=?" if client_id else ''
             args = (codex_id(path), client_id) if client_id else (codex_id(path),)
@@ -1249,7 +1254,7 @@ def remote(pid, table):
 
 # ----------------------------------------------------------------- commands
 
-def codex_summary(name, path):
+def codex_summary(name, path, *, include_text=True):
     """Session state, latest prompt and reply, and any action needed to read them."""
     board = board_state(name)[0]
     session_state = board if board in ('needs', 'wrapped') else None
@@ -1257,8 +1262,8 @@ def codex_summary(name, path):
         return session_state or 'unknown', '', '', (
             'FV cannot identify a Codex thread with saved history. Check the session name. '
             'For a new session, enter one prompt in its terminal, then retry fv read %s.' % name)
-    log_event('read-codex-history')
-    history = codex_history(path)
+    log_event('read-codex-history' if include_text else 'read-codex-state')
+    history = codex_history(path, include_text=include_text)
     pending = codex_pending(path)
     if not history:
         log_event('history-unavailable')
@@ -1281,6 +1286,9 @@ def codex_summary(name, path):
 
 
 def cmd_status(args):
+    if args not in ([], ['--details']):
+        raise Refuse('Usage: fv status [--details]')
+    details = bool(args)
     ps = panes()
     if not ps:
         return 'No tmux sessions are running.'
@@ -1293,7 +1301,7 @@ def cmd_status(args):
         harness = display_harness(p, table)
         title = reply = note = age = None
         if kind == 'codex':
-            st, title, reply, note = codex_summary(name, path)
+            st, title, reply, note = codex_summary(name, path, include_text=details)
         elif kind == 'unknown':
             st = 'unknown'
             hook_state, hook_age = board_state(name)
@@ -1302,8 +1310,9 @@ def cmd_status(args):
             note = ('FV cannot verify the active conversation.' if harness in AGENTS
                     else 'FV cannot identify the foreground program.') + ' Check the session on the host.'
         else:
-            st, age = live_state(name, path, p['pane'])
-            if path and left() > 8:
+            st, age = live_state(name, path, p['pane'] if details else None,
+                                 missing='idle' if details else 'unknown')
+            if details and path and left() > 8:
                 turn = last_turn(path)
                 if turn:
                     title, reply = turn[0], turn[2] or turn[5]
@@ -1316,6 +1325,8 @@ def cmd_status(args):
     for r in rows:
         counts.setdefault(r[3], []).append(r[2])
     head = '%d sessions.' % len(rows)
+    if not details:
+        head += ' Recorded states.'
     for st in ('needs', 'working', 'stopped', 'done'):
         if counts.get(st):
             head += ' %s: %s.' % (SAY[st].capitalize(), ', '.join(counts[st]))
@@ -1327,13 +1338,15 @@ def cmd_status(args):
             bits.append('orchestrator')
         if name == on_screen:
             bits.append('on your screen')
-        if title:
+        if details and title:
             bits.append(('last prompt: ' if kind == 'codex' else 'topic: ') + one_line(title, 60))
-        if reply:
+        if details and reply:
             bits.append('last reply: ' + one_line(reply, STATUS_LIMIT))
-        if note:
+        if details and note:
             bits.append(note)
         out.append(' - '.join(bits))
+    if not details and counts.get('unknown'):
+        out.append('Use fv read NAME to check a session with an unknown state.')
     return '\n'.join(out)
 
 
@@ -2034,7 +2047,8 @@ Run ~/bin/fv on the host over background SSH. No tmux attachment or screen switc
 Start with ~/bin/fv status. Use the exact session name it prints for every command.
 If the target is unclear, ask which session the user means.
 
-  fv status                         list sessions, state, harness, orchestrator and latest reply
+  fv status                         list sessions, recorded state, harness and orchestrator
+  fv status --details               add topics, prompt/reply excerpts and live Claude checks
   fv orchestrator                   find the coordinator without waking it
   fv orchestrator set NAME | clear  designate an exact live session or remove its role
   fv read NAME [--full]             read the latest conversation text
@@ -2047,6 +2061,9 @@ If the target is unclear, ask which session the user means.
   fv switch NAME                    move an attached SSH or mosh tmux client to NAME
   fv logs                           recent host-side calls, timing and last recorded step
   fv help                           show these instructions
+
+Status uses recorded state without capturing panes. Claude's recorded state can lag its terminal.
+Use fv read NAME for one conversation, or fv status --details for details across all sessions.
 
 Send the user's words once. For quotes or shell syntax, pass the text on stdin using a quoted
 here-document with a delimiter absent from the text. Keep prompts within 700 characters.
