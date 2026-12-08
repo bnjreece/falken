@@ -48,10 +48,10 @@ class SessionIndicatorTests(unittest.TestCase):
         return result
 
     def test_independent_indicators_in_wide_phone_and_voice_views(self):
-        sessions = [('design', 'claude', 'Claude Code', 'Claude'),
-                    ('planning-with-a-long-name', 'node /example/bin/codex.js', 'Codex', 'Codex'),
-                    ('tools', 'copilot', 'GitHub Copilot', 'Copilot'),
-                    ('codex-in-name-only', 'node unrelated.js', 'Unknown', 'Unknown')]
+        sessions = [('design', 'claude', 'Claude', 'CC'),
+                    ('planning-with-a-long-name', 'node /example/bin/codex.js', 'Codex', 'CX'),
+                    ('tools', 'copilot', 'Copilot', 'GH'),
+                    ('codex-in-name-only', 'node unrelated.js', 'Unknown', '?')]
         for name, program, _, _ in sessions:
             self.session(name, program, 'wrapped')
         for name, _, _, _ in sessions:
@@ -61,20 +61,43 @@ class SessionIndicatorTests(unittest.TestCase):
                 wide, narrow = self.rows(), self.rows(True)
                 status = self.call(FV, 'status').stdout.splitlines()[1:]
                 for key, _, label, short in sessions:
-                    self.assertIn(label, wide[key])
-                    self.assertEqual('Orchestrator ' in wide[key], key == name)
-                    self.assertIn(short, narrow[key])
-                    self.assertEqual('ORCH ' in narrow[key], key == name)
-                    self.assertIn('wrapped', narrow[key][:28])
-                    self.assertIn(short, narrow[key][:20])
+                    for line, width, provider, role in ((wide[key], 24, label, 'Orchestrator'),
+                                                         (narrow[key], 12, short, 'ORCH')):
+                        prefix = key if len(key) <= width else key[:width - 1] + '…'
+                        self.assertEqual(line[:width], prefix.ljust(width))
+                        self.assertEqual(line[width + 1:width + 8], 'wrapped')
+                        self.assertEqual(line[width + 15:].split()[0], provider)
+                        self.assertEqual(role in line.split(), key == name)
+                        if len(key) > width:
+                            self.assertTrue(line.endswith(key))
                     row = next(line for line in status if line.startswith(key + ' - '))
                     self.assertIn('wrapped', row)
-                    if short != 'Unknown':
+                    if label != 'Unknown':
                         self.assertNotIn('cannot identify the foreground program', row)
                     self.assertEqual('orchestrator' in row.split(' - '), key == name)
-                    self.assertIn({'Claude': 'claude', 'Codex': 'codex', 'Copilot': 'copilot',
-                                   'Unknown': 'unknown harness'}[short], row.split(' - '))
+                    self.assertIn({'CC': 'claude', 'CX': 'codex', 'GH': 'copilot',
+                                   '?': 'unknown harness'}[short], row.split(' - '))
                     self.assertEqual((self.board / key).read_text(), 'wrapped\n')
+
+    def test_done_and_needs_share_columns_and_long_names_still_match(self):
+        self.session('design', 'claude', 'needs')
+        long_name = 'planning-with-a-distinctive-suffix'
+        self.session(long_name, 'codex', 'done')
+        (self.home / '.claude/agent-tracks').write_text('2\t' + long_name + '\n')
+        for narrow in (True, False):
+            rows = self.rows(narrow)
+            done, needs = rows[long_name], rows['design']
+            self.assertEqual(done.index('done'), needs.index('needs'))
+            # The hand occupies two display cells.
+            self.assertEqual(done.index('CX' if narrow else 'Codex'),
+                             needs.index('CC' if narrow else 'Claude') + 1)
+            self.assertIn('✓', done)
+            self.assertIn('[2]', done)
+            match = self.call(SWITCH, '--list', FALKEN_SWITCH_NARROW=str(int(narrow))).stdout
+            result = subprocess.run(['fzf', '--ansi', '--delimiter=\t', '--with-nth=1',
+                                     '--filter=distinctive-suffix'], input=match, env=self.env,
+                                    capture_output=True, text=True, check=True)
+            self.assertEqual(result.stdout.rstrip('\n').split('\t')[1], long_name)
 
     def test_switcher_pins_only_the_matching_orchestrator(self):
         self.session('track', 'claude', 'idle')
@@ -120,8 +143,8 @@ class SessionIndicatorTests(unittest.TestCase):
         for narrow in (False, True):
             rows = self.rows(narrow)
             self.assertEqual(list(rows), ['planning', 'design', 'tools'])
-            self.assertTrue(all('Unknown' in display for display in rows.values()))
-            self.assertIn('ORCH ' if narrow else 'Orchestrator ', rows['planning'])
+            self.assertTrue(all(('?' if narrow else 'Unknown') in display.split() for display in rows.values()))
+            self.assertIn('ORCH' if narrow else 'Orchestrator', rows['planning'].split())
 
     def test_codex_launcher_needing_input_is_listed_without_claiming_thread_ownership(self):
         self.session('planning', 'node /example/bin/codex.js', 'needs')
@@ -130,7 +153,7 @@ class SessionIndicatorTests(unittest.TestCase):
         self.assertIn('Needs you: planning.', summary)
         self.assertRegex(row, r'^planning - needs you for [0-9]+s - codex - orchestrator - '
                               r'FV cannot verify the active conversation\. Check the session on the host\.$')
-        self.assertIn('ORCH Codex needs planning', self.rows(True)['planning'])
+        self.assertRegex(self.rows(True)['planning'], r'^planning +needs +✋ *\d+s CX ORCH')
 
     def test_exact_designation_rename_replacement_and_clear(self):
         self.session('orchestrator', 'copilot', 'idle')
@@ -146,4 +169,4 @@ class SessionIndicatorTests(unittest.TestCase):
         self.call(FV, 'orchestrator', 'set', 'orchestrator')
         self.call(FV, 'orchestrator', 'clear')
         self.assertIn('No orchestrator', self.call(FV, 'orchestrator').stdout)
-        self.assertFalse(any('Orchestrator ' in row for row in self.rows().values()))
+        self.assertFalse(any('Orchestrator' in row.split() for row in self.rows().values()))

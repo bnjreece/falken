@@ -1,12 +1,39 @@
 #!/usr/bin/env python3
 """List raw selector keys and display-only metadata for the local tmux switcher."""
+import os
 from pathlib import Path
 from runpy import run_path
+import unicodedata
+
+
+def name_column(name, width):
+    """Fit a name to terminal cells. The raw name remains the selection key."""
+    chars = []
+    used = 0
+    for char in name:
+        cells = 2 if unicodedata.east_asian_width(char) in ('W', 'F') else 1
+        if unicodedata.category(char) in ('Mn', 'Me', 'Cf'):
+            cells = 0
+        if used + cells > width:
+            while used >= width:
+                _, last_width = chars.pop()
+                used -= last_width
+            return ''.join(c for c, _ in chars) + '…' + ' ' * (width - used - 1)
+        chars.append((char, cells))
+        used += cells
+    return name + ' ' * (width - used)
+
 
 fv = run_path(str(Path(__file__).resolve().parents[1] / 'bin' / 'fv'))
 panes = fv['panes']()
 if panes:
     coordinator = fv['orchestrator_name'](panes)
     table = fv['ps_table']()
+    width = 24
+    if os.environ.get('FALKEN_SWITCH_NARROW') == '1':
+        # Reserve room for status, age, harness, ORCH and the fzf gutter.
+        columns = os.environ.get('FALKEN_SWITCH_COLS', '')
+        width = max(8, min(24, int(columns) - 26)) if columns.isascii() and columns.isdecimal() else 12
     for name, pane in panes.items():
-        print(fv['display_harness'](pane, table), 'orch' if name == coordinator else '-', name, sep='\t')
+        print(fv['display_harness'](pane, table), 'orch' if name == coordinator else '-',
+              name_column(name, width), name, sep='\t')

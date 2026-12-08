@@ -24,9 +24,9 @@ list() {
   tcol=$'\033[38;5;230m'; [ "$FELDD" = live ] || tcol=$'\033[38;5;240m'  # dim Track badges when SP-1 isn't driven
   R=$'\033[38;5;167m'; G=$'\033[38;5;78m'; D=$'\033[38;5;178m'   # done = amber (review me)
   Y=$'\033[38;5;180m'; W=$'\033[38;5;240m'; DIM=$'\033[2m'; RST=$'\033[0m'
-  local harness role label tag metadata tie
+  local harness role label tag metadata tie shown full_name gap
   metadata="$(dirname "$(readlink -f "$self")")/../scripts/switcher-sessions"
-  while IFS=$'\t' read -r harness role s; do
+  while IFS=$'\t' read -r harness role shown s; do
     [ -n "$s" ] || continue
     st="idle"; age=0; tracked=0; f="$dir/$s"
     if [ -f "$f" ]; then
@@ -47,17 +47,21 @@ list() {
     mark=""; [ "$s" = "$cur" ] && mark=" ${DIM}←here${RST}"
     tb=$(awk -F'\t' -v x="$s" '$2==x{print $1; exit}' "$HOME/.claude/agent-tracks" 2>/dev/null)
     badge=""; [ -n "$tb" ] && badge="$tcol"" [$tb]"$'\033[0m'   # SP-1 Track LED 1-4 (dim when feldd-cc offline)
-    case "$harness" in
-      claude) label='Claude Code' ;; codex) label=Codex ;; copilot) label='GitHub Copilot' ;; *) label=Unknown ;;
-    esac
-    tag=""; [ "$role" = orch ] && tag="Orchestrator "
+    # Name, state, age and harness each start in a fixed column. The needs hand is two cells.
+    gap=" "; [ "$st" = needs ] && gap=""
+    tag=""
     if [ "${FALKEN_SWITCH_NARROW:-0}" = 1 ]; then
-      case "$harness" in claude) label=Claude ;; copilot) label=Copilot ;; esac
-      [ "$role" = orch ] && tag="ORCH "
-      disp=$(printf '%s%s%s %s%s %s %s%s%s%s' "$col" "$icon" "$RST" "$tag" "$label" "$st" "$s" "${wait:+ $wait}" "$badge" "$mark")
+      case "$harness" in claude) label=CC ;; codex) label=CX ;; copilot) label=GH ;; *) label='?' ;; esac
+      [ "$role" = orch ] && tag=" ORCH"
     else
-      disp=$(printf '%s%s %s%s  %-4s  %s%s  %s%s%s%s%s' "$col" "$icon" "$lab" "$RST" "$wait" "$tag" "$label" "$col" "$s" "$RST" "$badge" "$mark")
+      case "$harness" in claude) label=Claude ;; codex) label=Codex ;; copilot) label=Copilot ;; *) label=Unknown ;; esac
+      [ "$role" = orch ] && tag="  Orchestrator"
     fi
+    # Keep the entire name searchable by fzf when the leading column was shortened.
+    full_name=""; [[ "$shown" == "$s"* ]] || full_name="  $s"
+    printf -v disp '%s%s%s %s%s %s%s%s%3s %s%s%s%s%s%s%s' \
+      "$col" "$shown" "$RST" "$col" "$lab" "$icon" "$RST" "$gap" "$wait" \
+      "$DIM" "$label" "$RST" "$tag" "$badge" "$mark" "$full_name"
     if [ "$role" = orch ]; then
       grp=-1; key=0
     elif [ -n "$tb" ]; then
@@ -166,7 +170,7 @@ if [ -f "$HOME/.claude/feldd-status" ]; then
     *)        FSTAT=$'\033[38;5;240m○ feldd-cc offline\033[0m' ;;
   esac
 fi
-export FALKEN_SWITCH_NARROW="$NARROW"
+export FALKEN_SWITCH_NARROW="$NARROW" FALKEN_SWITCH_COLS="$COLS"
 if [ "$NARROW" = 1 ]; then
   FOOTER=$'\033[1mF A L K E N\033[0m'   # one line: block letters render broken at phone font sizes
   HDR='⏎ jump · ^F filter · ^W wrap · ^X kill'
