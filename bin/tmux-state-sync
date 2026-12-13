@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""Seed/prune the board and reconcile two turn endings that fire no hook.
+"""Seed/prune the board and reconcile missing lifecycle events.
 
 Codex: only a terminal capacity error immediately followed by Codex's empty
 prompt qualifies. Copilot CLI: only a Ctrl+C `abort` record in the session's own
@@ -16,6 +16,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 import sys
 import time
@@ -114,7 +115,10 @@ def reconcile(live):
                 candidates[session] = before
         except OSError:
             pass
-    if not candidates:
+    resumes = []
+    if (SCRATCH / 'resumes').is_dir():
+        resumes = [s for s in live if '\t' not in s and follow_file(s).is_file()]
+    if not candidates and not resumes:
         return
 
     # Status refresh can run once per client per second. Keep the process/pane
@@ -136,6 +140,9 @@ def reconcile(live):
         guard.truncate()
         guard.write(str(time.time()))
         guard.flush()
+        reconcile_resumes(resumes)
+        if not candidates:
+            return
         panes_text = read_command('tmux', 'list-panes', '-a', '-F',
                                   '#{session_name}\t#{pane_id}\t#{pane_pid}\t#{pane_in_mode}\t#{pane_current_command}')
         if panes_text is None:
@@ -298,7 +305,103 @@ def reconcile_copilot(live):
             continue   # one bad session must not stop the refresh for the rest
 
 
+def follow_file(session):
+    if not session or '/' in session or session in ('.', '..') or any(c in session for c in '\t\n'):
+        raise ValueError('invalid session')
+    return SCRATCH / 'resumes' / hashlib.sha256(session.encode()).hexdigest()
+
+
+def plain_resume(session, pid):
+    """Identify a single foreground 'codex resume UUID', without interpreting prompt text."""
+    if not re.fullmatch(r'[1-9][0-9]{0,8}', pid):
+        raise ValueError('invalid pid')
+    panes = read_command('tmux', 'list-panes', '-s', '-t', '=' + session, '-F',
+                         '#{pane_id} #{pane_pid} #{pane_in_mode} #{pane_current_command} #{pane_tty}')
+    row = (panes or '').split()
+    if len(row) != 5 or row[2:4] != ['0', 'codex']:
+        raise ValueError('ambiguous pane')
+    args = read_command('ps', '-ww', '-p', pid, '-o', 'pid=,ppid=,tpgid=,pgid=,tty=,args=')
+    fields = (args or '').split()
+    if (len(fields) != 8 or fields[:5] != [pid, row[1], pid, pid, row[4][5:]]
+            or not row[4].startswith('/dev/') or Path(fields[5]).name != 'codex'
+            or fields[6] != 'resume'
+            or not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', fields[7])):
+        raise ValueError('expected a direct foreground resume')
+    return [row[0], row[1], row[4], pid, fields[7]]
+
+
+def follow_resume(session, pid=None):
+    """Project a plain resume's native activity until the next independent board write."""
+    marker = follow_file(session)
+    path = STATE / session
+    if pid == '':
+        raise ValueError('empty pid')
+    old = None if pid else marker.read_bytes()
+    previous = {} if pid else json.loads(old)
+    before = snapshot(path)
+    value = path.read_text().strip()
+    if value not in ('working', 'idle') or (not pid and previous['stamp'] != list(before)):
+        raise ValueError('state no longer owned')
+    identity = plain_resume(session, pid or previous['identity'][3])
+    home = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex').resolve()
+    database = home / 'thread_history_1.sqlite'
+    info = database.stat()
+    db_id = [database.as_uri(), info.st_dev, info.st_ino]
+    if not pid and (previous['identity'] != identity or previous['database'] != db_id):
+        raise ValueError('resume changed')
+    with contextlib.closing(sqlite3.connect(db_id[0] + '?mode=ro', uri=True, timeout=.1)) as db:
+        rows = db.execute('SELECT rollout_ordinal, turn_id, status FROM thread_turns '
+                          'WHERE thread_id=? ORDER BY rollout_ordinal DESC LIMIT 2',
+                          (identity[-1],)).fetchall()
+    if not rows or (len(rows) > 1 and rows[0][0] == rows[1][0]):
+        raise ValueError('no unique latest turn')
+    ordinal, turn, status = rows[0]
+    if type(ordinal) is not int or ordinal < 0 or not isinstance(turn, str) or not turn:
+        raise ValueError('invalid turn')
+    if not pid:
+        last, last_id = previous['turn']
+        if ordinal < last or (ordinal == last) != (turn == last_id):
+            raise ValueError('history regressed or turn identity changed')
+    target = {'inProgress': 'working', 'in_progress': 'working', 'completed': 'idle',
+              'interrupted': 'needs', 'failed': 'needs'}.get(status)
+    if not target or (pid and target != 'working'):
+        raise ValueError('no active resume')
+    if not pid and target == value and previous['turn'] == [ordinal, turn]:
+        return
+    if plain_resume(session, identity[3]) != identity:
+        raise ValueError('pane changed')
+    with state_lock(session, wait=.2):
+        after = database.stat()
+        if ((after.st_dev, after.st_ino) != (info.st_dev, info.st_ino) or snapshot(path) != before
+                or (not pid and marker.read_bytes() != old)):
+            raise ValueError('state changed')
+        marker.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if value != target:
+            path.write_text(target + '\n')
+        if target == 'needs':
+            marker.unlink(missing_ok=True)
+        else:
+            marker.write_text(json.dumps(dict(identity=identity, database=db_id,
+                                              turn=[ordinal, turn], stamp=snapshot(path))))
+
+
+def reconcile_resumes(live):
+    for session in live:
+        try:
+            follow_resume(session)
+        except (OSError, ValueError, IndexError, TypeError, KeyError, sqlite3.Error):
+            continue
+
+
 def main():
+    if len(sys.argv) == 4 and sys.argv[1] == '--follow-resume':
+        follow_resume(sys.argv[2], sys.argv[3])
+        return
+    if len(sys.argv) == 3 and sys.argv[1] == '--unfollow-resume':
+        marker = follow_file(sys.argv[2])
+        with state_lock(sys.argv[2], wait=.2):
+            marker.unlink(missing_ok=True)
+        return
     if len(sys.argv) == 3 and sys.argv[1] == '--remove-state':
         write_state(sys.argv[2], None)
         return
@@ -306,7 +409,7 @@ def main():
         write_state(sys.argv[2], sys.argv[3])
         return
     if len(sys.argv) != 1:
-        raise ValueError('usage: tmux-state-sync [--write-state SESSION STATE]')
+        raise ValueError('usage: tmux-state-sync [--write-state SESSION STATE | --follow-resume SESSION PID | --unfollow-resume SESSION]')
     output = read_command('tmux', 'list-sessions', '-F', '#{session_name}')
     if not output:
         return  # A failed inventory must never prune the board.
@@ -334,7 +437,7 @@ def main():
 if __name__ == '__main__':
     try:
         main()
-    except (OSError, ValueError):
+    except (OSError, ValueError, sqlite3.Error):
         # Status rendering must remain usable if state storage is unavailable.
         if len(sys.argv) > 1:
             sys.exit(1)

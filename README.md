@@ -78,6 +78,12 @@ The local switcher reads session names, state and process information. It lets t
 
 An SSH or voice client receives the output of the commands it runs. Grant access only to devices, accounts and AI services authorized for that work. The installer configures no remote connection. Local FV diagnostics include session names and timing.
 
+### Following a direct Codex resume
+
+A plain `codex resume UUID` can run without Falken lifecycle hooks. To repair its status without restarting the turn, run `tmux-state-sync --follow-resume SESSION PID` while it is working. Use the foreground Codex PID in a single tmux pane launched from its shell. The board checks the pane, terminal, process and original command, then reads only turn identifiers, sequence numbers and status for that UUID from the local Codex history database during normal refresh. No prompt or reply is read by the follower.
+
+A running turn shows `working`. A completed turn returns to `idle` because no Stop hook ran verification. Failure or interruption shows `needs`. A separate state write, including a wrap or permission request, takes priority. The follower cannot detect a permission prompt without a hook or track an in-app thread switch. Use `tmux-state-sync --unfollow-resume SESSION` before switching threads. If the process or local history becomes unavailable, the last state stays visible. Claude Code, Copilot and wrapped sessions keep their existing behavior. Use the normal Falken launcher for future sessions with full hook support.
+
 ## First session
 
 Start a fresh Claude Code or Codex session in any project and ask, “Using Falken, how do I check a session without waking it?” Both harnesses discover the same [Falken session guide](skills/falken-sessions/SKILL.md). Ordinary chat and agent work use the provider’s native tools. Use Falken when operating its board or a named Falken session. Dictation into a chat follows the same routing as typing. The installer links the guides for both harnesses and preserves existing custom skills.
